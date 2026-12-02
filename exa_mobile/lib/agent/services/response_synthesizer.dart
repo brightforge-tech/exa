@@ -81,38 +81,62 @@ Reply with ONLY this JSON structure (no prose outside it):
     String behaviorBlock = '',
     String evidencePack = '',
     int? responseTokenBudget,
+    bool deliberate = deliberates,
   }) async {
-    final response = await client.createMessage(
-      apiKey: apiKey,
-      model: model,
-      system: systemPromptWith(behaviorBlock),
-      messages: [
-        {
-          'role': 'user',
-          'content': buildPrompt(
-            contract: contract,
-            report: report,
-            draftResponse: draftResponse,
-            evidencePack: evidencePack,
-            responseTokenBudget: responseTokenBudget,
-          ),
-        },
-      ],
-      tools: const [],
-      // A confirmation does not need the headroom a weekly rundown does,
-      // and an unbounded ceiling is how a two-line answer becomes six
-      // paragraphs. The frame sized this from what the request asked for;
-      // the multiplier leaves room for the JSON envelope around the
-      // message itself. A model that thinks first gets room for that on
-      // top, or it is cut off with the message unwritten.
-      maxTokens: responseTokenBudget == null
-          ? 8192
-          : ((responseTokenBudget * 2).clamp(512, 8192) +
-                  OpenAiCompatibleClient.headroomOf(client))
-              .clamp(512, 8192),
-    );
+    final system = systemPromptWith(behaviorBlock);
+    final messages = [
+      {
+        'role': 'user',
+        'content': buildPrompt(
+          contract: contract,
+          report: report,
+          draftResponse: draftResponse,
+          evidencePack: evidencePack,
+          responseTokenBudget: responseTokenBudget,
+        ),
+      },
+    ];
+    // A confirmation does not need the headroom a weekly rundown does,
+    // and an unbounded ceiling is how a two-line answer becomes six
+    // paragraphs. The frame sized this from what the request asked for;
+    // the multiplier leaves room for the JSON envelope around the
+    // message itself. A model that thinks first gets room for that on
+    // top, or it is cut off with the message unwritten.
+    final maxTokens = responseTokenBudget == null
+        ? 8192
+        : ((responseTokenBudget * 2).clamp(512, 8192) +
+                OpenAiCompatibleClient.headroomOf(client))
+            .clamp(512, 8192);
+    final response = client is OpenAiCompatibleClient
+        ? await client.createMessage(
+            apiKey: apiKey,
+            model: model,
+            system: system,
+            messages: messages,
+            tools: const [],
+            maxTokens: maxTokens,
+            deliberate: deliberate,
+          )
+        : await client.createMessage(
+            apiKey: apiKey,
+            model: model,
+            system: system,
+            messages: messages,
+            tools: const [],
+            maxTokens: maxTokens,
+          );
     return SynthesizedResponse.parse(response.text);
   }
+
+  /// Whether the rewrite is asked for with the model's deliberation on.
+  ///
+  /// Off, as for the repair (see `ResponseRepairer.deliberates`). The work
+  /// was done in the tool loop, where the model did its thinking; this call
+  /// writes up results it is handed. Left on, a reasoning model given a
+  /// large evidence pack - two pages of invoices to total - could spend the
+  /// whole allowance deliberating and return an empty message, which the
+  /// pipeline then had to repair from a report that holds no data.
+  static const deliberates = false;
 
   static String buildPrompt({
     required CompletionContract contract,

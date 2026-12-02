@@ -7,6 +7,7 @@ import '../security/capability_policy.dart';
 import 'action_lexicon.dart';
 import 'contract_action_resolver.dart';
 import 'date_consistency.dart';
+import 'recovered_failures.dart';
 
 /// Decides whether the answer the action phase wrote can go to the user as
 /// it is.
@@ -20,11 +21,13 @@ import 'date_consistency.dart';
 /// to say the same thing from less.
 ///
 /// The rewrite exists for turns whose own account cannot be taken on trust:
-/// something was created or changed, something failed, or work was planned
-/// and not done. None of that is true of a turn that only looked things up
-/// and did everything it set out to. For those the draft is checked here,
-/// in code, and delivered; anything this cannot vouch for is rewritten as
-/// before.
+/// something failed, work was planned and not done, or a change was made
+/// that the draft may misreport. A turn that only looked things up and did
+/// everything it set out to is checked here, in code, and delivered. So is
+/// one that created or sent things, when the draft names each of them and
+/// claims no kind of change that did not happen; deletions, rule changes
+/// and purchases are always rewritten. Anything this cannot vouch for is
+/// rewritten as before.
 class DraftDelivery {
   const DraftDelivery();
 
@@ -96,6 +99,90 @@ class DraftDelivery {
     'outline', 'recap',
   };
 
+  /// Whether [draft] reads as a message at all: long enough to be an
+  /// answer, and not a reply envelope or template markup.
+  static bool isProse(String draft) {
+    final text = draft.trim();
+    return text.length >= minimumLength &&
+        !text.startsWith('{') &&
+        !text.startsWith('[{') &&
+        !_markup.hasMatch(text);
+  }
+
+  /// Changes a draft may report in its own words, once code has checked
+  /// that it names each one. A create or a send leaves a record that says
+  /// exactly what was made or sent; the draft is held to that record.
+  static const accountableChanges = {
+    ToolCapability.localWrite,
+    ToolCapability.outbound,
+  };
+
+  /// What a change is called by, in the order a record usually carries it.
+  static const _nameKeys = [
+    'title', 'name', 'subject', 'invoice_number', 'quote_number', 'number',
+    'reference',
+  ];
+
+  static final _sendWords =
+      RegExp(r'\b(sent|emailed|texted|messaged|forwarded|replied)\b');
+  static final _removeWords =
+      RegExp(r'\b(deleted|removed|cancell?ed|archived)\b');
+
+  /// Null when [text] accounts for every change; otherwise why it does not.
+  ///
+  /// The verifier checks a rewrite against the claims the model declares
+  /// beside it. A draft is prose and declares none, so that check cannot
+  /// run on it - which is why every turn that changed anything used to be
+  /// rewritten, at a model call each. This is the same question asked of
+  /// the prose: is each thing that was made named in it, and does it claim
+  /// a kind of change that did not happen?
+  static String? _unaccountedChange(
+      String text, List<ToolExecutionRecord> changes) {
+    if (changes.isEmpty) return null;
+    final lower = text.toLowerCase();
+    for (final record in changes) {
+      final names = _namesOf(record);
+      // Nothing to hold the draft to: it cannot be vouched for.
+      if (names.isEmpty) return 'changed_something';
+      if (!names.any((name) => lower.contains(name.toLowerCase()))) {
+        return 'change_not_named';
+      }
+    }
+    final sent = changes.any((record) =>
+        CapabilityGate.capabilityOf(record.toolName) ==
+        ToolCapability.outbound);
+    if (!sent && _sendWords.hasMatch(lower)) return 'claims_unmade_change';
+    // Nothing removed reaches here (see [accountableChanges]).
+    if (_removeWords.hasMatch(lower)) return 'claims_unmade_change';
+    return null;
+  }
+
+  /// The names a change is known by: what the tool returned, what it was
+  /// given, and one level into an API call's body or result.
+  static List<String> _namesOf(ToolExecutionRecord record) {
+    final sources = <Map>[];
+    void add(Object? value) {
+      if (value is Map) sources.add(value);
+    }
+
+    add(record.rawResult);
+    add(record.arguments);
+    final raw = record.rawResult;
+    if (raw is Map) {
+      add(raw['result']);
+      add(raw['task']);
+      add(raw['event']);
+    }
+    add(record.arguments['params']);
+    add(record.arguments['body']);
+    return [
+      for (final source in sources)
+        for (final key in _nameKeys)
+          if (source[key] is String && (source[key] as String).trim().length > 2)
+            (source[key] as String).trim(),
+    ];
+  }
+
   /// Null when [draft] may be delivered as written; otherwise the reason it
   /// is rewritten, as a short code for the turn's diagnostics.
   String? reasonToRewrite({
@@ -116,30 +203,41 @@ class DraftDelivery {
     if (escalated) return 'escalated';
 
     var looked = false;
+    final recovered = RecoveredFailures.idsIn(records);
+    final changes = <ToolExecutionRecord>[];
     for (final record in records) {
       if (record.isControlPlane) continue;
+      // A wrong first lookup put right by a later one: the draft was
+      // written with the right result in front of it.
+      if (recovered.contains(record.toolCallId)) continue;
       if (record.status != ToolExecutionStatus.success) return 'tool_failed';
       if (record.wasDeduplicated) return 'changed_something';
       final capability = CapabilityGate.capabilityOf(record.toolName);
       if (capability == ToolCapability.read) {
         looked = true;
-      } else if (!intakeTools.contains(record.toolName)) {
+      } else if (intakeTools.contains(record.toolName)) {
+        continue;
+      } else if (accountableChanges.contains(capability)) {
+        changes.add(record);
+      } else {
+        // Deletions, rule changes and purchases are always written up
+        // from the record: the reader must be told exactly what went.
         return 'changed_something';
       }
     }
-    // Nothing was read, so there is nothing for the draft to be a report of.
-    if (!looked) return 'read_nothing';
+    // Nothing was read or done, so there is nothing for the draft to be a
+    // report of.
+    if (!looked && changes.isEmpty) return 'read_nothing';
 
     if (report.hasFailures || report.hasWarnings) return 'has_failures';
-    if (report.tasksCreated.isNotEmpty ||
-        report.eventsCreated.isNotEmpty ||
-        report.eventsModified.isNotEmpty ||
-        report.emailDigestItems.isNotEmpty ||
+    if (report.emailDigestItems.isNotEmpty ||
         report.filesAffected.isNotEmpty ||
         report.screensCreated.isNotEmpty ||
         report.rulesChanged.isNotEmpty) {
       return 'changed_something';
     }
+    final unaccounted = _unaccountedChange(text, changes);
+    if (unaccounted != null) return unaccounted;
     final known = toolNames.toSet();
     for (final action in contract.actions) {
       if (!action.required || action.isResolved) continue;

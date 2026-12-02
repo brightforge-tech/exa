@@ -59,6 +59,8 @@ Reply with ONLY this JSON structure (no prose outside it):
     List<String> authoritativeDates = const [],
     int? responseTokenBudget,
     bool deliberate = deliberates,
+    String evidencePack = '',
+    String? draftResponse,
   }) async {
     final messages = [
       {
@@ -73,6 +75,8 @@ Reply with ONLY this JSON structure (no prose outside it):
           brokenConstraints: brokenConstraints,
           fabricatedDates: fabricatedDates,
           authoritativeDates: authoritativeDates,
+          evidencePack: evidencePack,
+          draftResponse: draftResponse,
         ),
       },
     ];
@@ -131,8 +135,12 @@ Reply with ONLY this JSON structure (no prose outside it):
     String behaviorBlock = '',
     List<String> brokenConstraints = const [],
     int? responseTokenBudget,
+    String evidencePack = '',
+    String? draftResponse,
   }) =>
       repair(
+        evidencePack: evidencePack,
+        draftResponse: draftResponse,
         client: client,
         apiKey: apiKey,
         model: model,
@@ -161,6 +169,8 @@ Reply with ONLY this JSON structure (no prose outside it):
     List<String> brokenConstraints = const [],
     List<String> fabricatedDates = const [],
     List<String> authoritativeDates = const [],
+    String evidencePack = '',
+    String? draftResponse,
   }) {
     final buffer = StringBuffer()
       ..writeln('Original request:')
@@ -233,10 +243,35 @@ Reply with ONLY this JSON structure (no prose outside it):
     }
     buffer
       ..writeln('Previous response:')
-      ..writeln(originalResponse.message)
+      ..writeln(originalResponse.message.trim().isEmpty
+          ? '(empty - nothing was written; write the answer itself)'
+          : originalResponse.message)
       ..writeln()
       ..writeln('Execution report:')
-      ..writeln(jsonEncode(report.toJson()))
+      ..writeln(jsonEncode(report.toJson()));
+    // The report says a lookup happened, never what it found. Without the
+    // results a repair of a question-answering turn could only describe the
+    // process: "I looked up your invoices" in place of the total, "I read
+    // your tasks" in place of the tasks.
+    if (evidencePack.trim().isNotEmpty) {
+      buffer
+        ..writeln()
+        ..writeln('What the turn found (the only source for names, numbers '
+            'and dates in your message - if it is not here or in the '
+            'report, you do not know it):')
+        ..writeln(evidencePack.trim());
+    }
+    if (draftResponse != null &&
+        draftResponse.trim().isNotEmpty &&
+        draftResponse.trim() != originalResponse.message.trim()) {
+      buffer
+        ..writeln()
+        ..writeln('The answer written while the work was being done, with '
+            'every result in front of it (internal - reuse what is '
+            'accurate):')
+        ..writeln(draftResponse.trim());
+    }
+    buffer
       ..writeln()
       ..writeln('Produce the corrected final response now.');
     return buffer.toString();

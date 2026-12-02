@@ -1593,7 +1593,19 @@ class AgentOrchestrator {
       for (final memory in memories?.memories ?? const []) {
         evidence.addMemory(memory);
       }
+      // A catalogue read to find the right operation is how the turn found
+      // its way, not what it found - unless it is all the turn read ("what
+      // can my ERP do?"). Left in, 35 operation descriptions took the room
+      // two pages of invoices needed.
+      final foundSomethingElse = records.any((record) =>
+          !record.isControlPlane &&
+          record.status == ToolExecutionStatus.success &&
+          !EvidenceLedger.catalogueTools.contains(record.toolName));
       for (final record in records) {
+        if (foundSomethingElse &&
+            EvidenceLedger.catalogueTools.contains(record.toolName)) {
+          continue;
+        }
         evidence.addToolRecord(record);
       }
 
@@ -1743,6 +1755,9 @@ class AgentOrchestrator {
 
       if (needsSynthesis) {
         synthesisStopwatch.start();
+        // Built once: the rewrite and any repair of it work from the same
+        // findings.
+        final evidencePack = evidence.pack(maxChars: budget.evidenceChars);
         try {
           synthesized = await _synthesizer.synthesize(
             client: activeClient,
@@ -1752,10 +1767,35 @@ class AgentOrchestrator {
             report: report,
             draftResponse: draftText,
             behaviorBlock: behaviorPlan.synthesisBlock,
-            evidencePack: evidence.pack(maxChars: budget.evidenceChars),
+            evidencePack: evidencePack,
             responseTokenBudget: frame.responseTokenBudget,
           );
           synthesisPerformed = true;
+
+          // An empty rewrite is the rewrite failing, not a message to
+          // correct. The draft was written with every result in front of
+          // it; it goes through the same checks below, and a repair - if
+          // one is still needed - corrects it rather than starting from
+          // nothing.
+          if (synthesized.message.trim().isEmpty &&
+              DraftDelivery.isProse(draftText)) {
+            synthesized = SynthesizedResponse(
+              message: draftText.trim(),
+              includedOutputs: {
+                for (final output in contract.requiredOutputs)
+                  // A question owed is only covered by asking one.
+                  if (output != ResponseOutputType.followUpQuestion ||
+                      draftText.trim().endsWith('?'))
+                    output,
+              },
+            );
+            unawaited(registry.diagnostics.record(
+              code: 'SYNTHESIS_EMPTY_USED_DRAFT',
+              message: 'The rewrite came back empty; the answer written '
+                  'during the tool loop was checked and used instead.',
+              context: {'draft_chars': draftText.trim().length},
+            ));
+          }
 
           // Measurable rules ("at most two bullets", "no tables") are
           // checked - and where possible corrected - in code. Only what
@@ -1832,6 +1872,8 @@ class AgentOrchestrator {
                 verification: verification,
                 behaviorBlock: behaviorPlan.repairBlock,
                 responseTokenBudget: frame.responseTokenBudget,
+                evidencePack: evidencePack,
+                draftResponse: draftText,
                 brokenConstraints: [
                   for (final failure in outputFailures) '$failure',
                   if (relevance.requiresRepair)

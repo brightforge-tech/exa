@@ -1,5 +1,6 @@
 import '../models/agent_execution_report.dart';
 import '../models/tool_execution_record.dart';
+import 'recovered_failures.dart';
 import 'tool_labels.dart';
 
 /// Converts the turn's tool execution records into one normalized report
@@ -29,11 +30,15 @@ class ExecutionReportBuilder {
     final warnings = <String>[];
     final uncertainItems = <String>[];
     final partialFailures = <String>[];
+    final recovered = RecoveredFailures.idsIn(records);
 
     for (final record in records) {
       // Scope expansion changes the control environment; it never completes
       // part of the user's request, so it stays out of the report.
       if (record.isControlPlane) continue;
+      // A lookup the turn later got right is not a failure to report: the
+      // successful call is in here, and that is what the user asked about.
+      if (recovered.contains(record.toolCallId)) continue;
 
       switch (record.status) {
         // These strings are read back to the user by the synthesizer, so

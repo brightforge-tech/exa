@@ -138,6 +138,11 @@ class EvidenceLedger {
     );
   }
 
+  /// Tools that list what the agent can call rather than anything the user
+  /// asked about. Their results guide the next call; they are not evidence
+  /// for the answer unless they are the whole answer.
+  static const catalogueTools = {'list_api_operations', 'list_workflows'};
+
   /// The pack size used when the caller does not know the model's window.
   static const defaultPackChars = 6000;
 
