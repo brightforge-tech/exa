@@ -16,6 +16,7 @@ import '../../services/voice/wake_phrase.dart';
 import '../../shared/chat_timestamp.dart';
 import '../../shared/providers.dart';
 import '../../shared/theme/exa_theme.dart';
+import '../../shared/widgets/copy_on_tap.dart';
 import '../../shared/widgets/exa_orb.dart';
 import 'chat_controller.dart';
 import 'clear_conversation_dialog.dart';
@@ -1078,7 +1079,8 @@ class _MessageBubble extends StatelessWidget {
               ),
               const SizedBox(width: 8),
             ],
-            Flexible(child: bubble),
+            Flexible(
+                child: CopyOnTap(text: message.content, child: bubble)),
           ],
         ),
       ),

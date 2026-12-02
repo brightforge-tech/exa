@@ -6,6 +6,7 @@ import '../../data/models/chat_message.dart';
 import '../../services/overlay/overlay_panel_channel.dart';
 import '../../shared/chat_timestamp.dart';
 import '../../shared/theme/exa_theme.dart';
+import '../../shared/widgets/copy_on_tap.dart';
 import 'overlay_chat_controller.dart';
 import 'voice_input_controller.dart';
 import 'voice_mic_button.dart';
@@ -302,49 +303,52 @@ class _UserBubble extends StatelessWidget {
         (message.meta?['attachments'] as List?)?.cast<String>() ?? const [];
     return Align(
       alignment: Alignment.centerRight,
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 3),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        constraints: const BoxConstraints(maxWidth: 300),
-        decoration: BoxDecoration(
-          color: ExaColors.accentContainer,
-          borderRadius: BorderRadius.circular(14),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            if (attachments.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 4),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.attach_file,
-                        size: 13, color: ExaColors.onAccentContainer),
-                    const SizedBox(width: 4),
-                    Flexible(
-                      child: Text(
-                        attachments.join(', '),
-                        style: const TextStyle(
-                            fontSize: 11,
-                            color: ExaColors.onAccentContainer),
-                        overflow: TextOverflow.ellipsis,
+      child: CopyOnTap(
+        text: message.content,
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 3),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          constraints: const BoxConstraints(maxWidth: 300),
+          decoration: BoxDecoration(
+            color: ExaColors.accentContainer,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              if (attachments.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.attach_file,
+                          size: 13, color: ExaColors.onAccentContainer),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          attachments.join(', '),
+                          style: const TextStyle(
+                              fontSize: 11,
+                              color: ExaColors.onAccentContainer),
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-            if (message.content.isNotEmpty)
-              Text(message.content,
-                  style:
-                      const TextStyle(color: ExaColors.onAccentContainer)),
-            const SizedBox(height: 3),
-            Text(chatTimestamp(message.createdAt),
-                style: TextStyle(
-                    fontSize: 10,
-                    color: ExaColors.onAccentContainer
-                        .withValues(alpha: 0.75))),
-          ],
+              if (message.content.isNotEmpty)
+                Text(message.content,
+                    style:
+                        const TextStyle(color: ExaColors.onAccentContainer)),
+              const SizedBox(height: 3),
+              Text(chatTimestamp(message.createdAt),
+                  style: TextStyle(
+                      fontSize: 10,
+                      color: ExaColors.onAccentContainer
+                          .withValues(alpha: 0.75))),
+            ],
+          ),
         ),
       ),
     );
@@ -363,28 +367,31 @@ class _AssistantBubble extends StatelessWidget {
   Widget build(BuildContext context) {
     return Align(
       alignment: Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 3),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        constraints: const BoxConstraints(maxWidth: 320),
-        decoration: BoxDecoration(
-          color: ExaColors.surfaceHigh,
-          borderRadius: BorderRadius.circular(14),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(text, style: const TextStyle(color: ExaColors.textPrimary)),
-            if (at != null) ...[
-              const SizedBox(height: 3),
-              Text(chatTimestamp(at!),
-                  style: TextStyle(
-                      fontSize: 10,
-                      color:
-                          ExaColors.textSecondary.withValues(alpha: 0.75))),
+      child: CopyOnTap(
+        text: text,
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 3),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          constraints: const BoxConstraints(maxWidth: 320),
+          decoration: BoxDecoration(
+            color: ExaColors.surfaceHigh,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(text, style: const TextStyle(color: ExaColors.textPrimary)),
+              if (at != null) ...[
+                const SizedBox(height: 3),
+                Text(chatTimestamp(at!),
+                    style: TextStyle(
+                        fontSize: 10,
+                        color:
+                            ExaColors.textSecondary.withValues(alpha: 0.75))),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );
