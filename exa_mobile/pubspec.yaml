@@ -65,6 +65,9 @@ dependencies:
   # screens untestable at some times of day. clock.now() is the real clock
   # unless a test wraps the call in withClock().
   clock: ^1.1.2
+  # OpenAPI / Swagger specs for connected business systems are as often YAML
+  # as JSON. Already in the lock file through other packages.
+  yaml: ^3.1.3
 
   # Design: BrightForge type pairing (Sora display + Manrope body)
   google_fonts: ^6.2.1

@@ -6,6 +6,8 @@ import '../agent/orchestrator/agent_orchestrator.dart';
 import '../agent/tools/tool_registry.dart';
 import '../data/database/app_database.dart';
 import '../data/repositories/idempotency_repository.dart';
+import '../data/repositories/api_connection_repository.dart';
+import '../services/api/api_connector.dart';
 import '../data/repositories/attachment_repository.dart';
 import '../data/repositories/audit_repository.dart';
 import '../data/repositories/behavior_repository.dart';
@@ -151,6 +153,13 @@ final provenanceRepositoryProvider =
     Provider((ref) => ProvenanceRepository(ref.watch(appDatabaseProvider)));
 final browserContextRepositoryProvider = Provider(
     (ref) => BrowserContextRepository(ref.watch(appDatabaseProvider)));
+/// Connected business systems (ERP, CRM). One instance, shared by the
+/// settings screens and the tool registry.
+final apiConnectionRepositoryProvider = Provider(
+    (ref) => ApiConnectionRepository(ref.watch(appDatabaseProvider)));
+
+/// Calls connected systems' APIs and downloads their specs.
+final apiConnectorProvider = Provider((ref) => ApiConnector());
 final connectedAccountRepositoryProvider = Provider(
     (ref) => ConnectedAccountRepository(ref.watch(appDatabaseProvider)));
 final auditRepositoryProvider =
@@ -299,6 +308,8 @@ final Provider<ToolRegistry> toolRegistryProvider =
       chatMessages: ref.watch(inboundMessageRepositoryProvider),
       messageIngest: ref.watch(messageIngestServiceProvider),
       idempotency: ref.watch(idempotencyRepositoryProvider),
+      apiConnections: ref.watch(apiConnectionRepositoryProvider),
+      apiConnector: ref.watch(apiConnectorProvider),
       isPermissionEnabled:
           ref.watch(settingsRepositoryProvider).isPermissionEnabled,
     ));

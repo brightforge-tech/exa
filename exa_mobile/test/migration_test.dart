@@ -929,7 +929,8 @@ void main() {
     await db.open(overridePath: path);
 
     final version = await db.db.rawQuery('PRAGMA user_version');
-    expect(version.first.values.first, 26);
+    // v27 (connected systems) runs on top; it touches no media column.
+    expect(version.first.values.first, 27);
 
     // Every pre-existing row survives, and the new columns carry the
     // never-offered defaults on them - which is the literal truth for media

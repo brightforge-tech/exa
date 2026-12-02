@@ -55,6 +55,8 @@ phone — WhatsApp, SMS, Signal, Telegram, email, your calendar, your files.
 | **Screens on demand** | Ask for "a board of everything overdue" and Exa builds it from safe, whitelisted components: cards, tables, charts, kanban, forms. |
 | **Floating bubble** | Talk to Exa from any app; share the screen with it when you choose to. |
 | **Secure browser** | A built-in browser with a "Send to Exa" button — pages reach Exa only when you share them. |
+| **Business systems** | Connect your ERP, CRM or accounting system through its API - import its OpenAPI spec and Exa can look up, create and send invoices, quotes and orders. Reads run straight away; creating, sending and deleting ask first. Credentials stay in the phone's encrypted storage. |
+| **Workflows** | Ask Exa to remember a procedure ("chase overdue invoices": find them in the ERP, send each one) and run it by name or on a schedule, with a grant for exactly the one action it may take unattended. |
 | **Device control** *(optional)* | Set Exa up as the phone's device owner to let it change settings and drive apps through Android's accessibility service. See [docs/PROVISION_DEVICE.md](exa_mobile/docs/PROVISION_DEVICE.md). |
 
 ## Quick start

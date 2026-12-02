@@ -9,6 +9,7 @@ import '../../data/models/day_plan_entry.dart';
 import '../../data/models/inbound_media.dart';
 import '../../data/models/scheduled_job.dart';
 import '../../data/models/task_item.dart';
+import '../../data/repositories/api_connection_repository.dart';
 import '../../data/repositories/attachment_repository.dart';
 import '../../data/repositories/day_plan_repository.dart';
 import '../../data/repositories/behavior_repository.dart';
@@ -32,6 +33,7 @@ import '../../data/repositories/user_collection_repository.dart';
 import '../../features/dynamic_ui/collection_rules.dart';
 import '../../features/dynamic_ui/screen_query.dart';
 import '../../features/dynamic_ui/screen_schema.dart';
+import '../../services/api/api_connector.dart';
 import '../../services/background_jobs/job_runner.dart';
 import '../../services/browser/browser_bridge.dart';
 import '../../services/calendar/calendar_sync_service.dart';
@@ -56,8 +58,12 @@ import '../security/capability_policy.dart';
 import '../security/content_trust.dart';
 import '../security/write_scope.dart';
 import '../services/duplicate_guard.dart';
+import '../skills/workflow_grants.dart';
+import '../skills/workflow_skill_repository.dart';
 import 'agent_tool.dart';
+import 'api_tools.dart';
 import 'tool_domains.dart';
+import 'workflow_tools.dart';
 
 /// Built-in app screens the agent may navigate to with `open_screen`.
 const builtInScreenRoutes = <String, String>{
@@ -82,6 +88,8 @@ const builtInScreenRoutes = <String, String>{
   'pending_approvals': '/settings/pending',
   'overlay_settings': '/settings/overlay',
   'phone_access': '/settings/phone-access',
+  'business_systems': '/settings/business-systems',
+  'workflows': '/settings/workflows',
 };
 
 class ToolRegistry {
@@ -112,6 +120,8 @@ class ToolRegistry {
     InboundMessageRepository? chatMessages,
     MessageIngestService? messageIngest,
     WebSearchService? webSearch,
+    ApiConnectionRepository? apiConnections,
+    ApiConnector? apiConnector,
     this.messagingBridge = const MessagingBridge(),
     this.phoneBridge = const PhoneBridge(),
     DeviceControl? deviceControl,
@@ -123,6 +133,11 @@ class ToolRegistry {
     // Defaulted like the repositories around it: it holds nothing but an
     // HTTP client, and makes no request until a web tool is called.
     this.webSearch = webSearch ?? WebSearchService();
+    // Defaulted for the same reason: a stateless wrapper over the database
+    // (secrets in secure storage) and an HTTP client that makes no request
+    // until an API tool is called.
+    this.apiConnections = apiConnections ?? ApiConnectionRepository(database);
+    this.apiConnector = apiConnector ?? ApiConnector();
     // Defaulted rather than required, like `attachments` above: a required
     // argument here would have to be threaded through the app, the overlay,
     // two background isolates and every test that builds a registry, all to
@@ -166,6 +181,17 @@ class ToolRegistry {
   /// Public web search and page reading, for what neither the model nor
   /// the user's own data can answer.
   late final WebSearchService webSearch;
+
+  /// The user's connected business systems and the operations on them.
+  late final ApiConnectionRepository apiConnections;
+  late final ApiConnector apiConnector;
+
+  late final ApiTools _apiTools =
+      ApiTools(connections: apiConnections, connector: apiConnector);
+
+  /// Saved workflows (user-owned workflow skills).
+  late final WorkflowSkillRepository workflowSkills =
+      WorkflowSkillRepository(database);
 
   /// Reaches the live notification actions, so it is only useful on the main
   /// engine — which is also the only place a reply may be sent from.
@@ -501,7 +527,15 @@ class ToolRegistry {
       // file text - is content, not instruction. It is labelled and its
       // directive-looking lines are marked here, at the one place every
       // tool result passes through, so no caller can forget to.
-      final result = _applyContentTrust(name, raw, capabilities);
+      final result = _applyContentTrust(
+        name,
+        raw,
+        capabilities,
+        // A connection the user marked trusted is their own system of
+        // record; its answers are app state, not outside content.
+        trustedSource: ExternalContentGuard.externalSourceFor(name) == 'api' &&
+            await _apiTools.isTrusted(input['connection']),
+      );
       // The log entry and the duplicate-execution guard have to agree. Two
       // separate commits means a process death between them leaves an
       // action that ran with nothing recording it - and the next attempt
@@ -592,9 +626,11 @@ class ToolRegistry {
   ToolResult _applyContentTrust(
     String name,
     ToolResult result,
-    CapabilityContext capabilities,
-  ) {
-    final source = ExternalContentGuard.externalSourceFor(name);
+    CapabilityContext capabilities, {
+    bool trustedSource = false,
+  }) {
+    final source =
+        trustedSource ? null : ExternalContentGuard.externalSourceFor(name);
     if (source == null || !result.success || result.data == null) {
       return result;
     }
@@ -695,12 +731,13 @@ class ToolRegistry {
       ToolDomains.messages: _messageTools(),
       ToolDomains.files: _fileTools(),
       ToolDomains.browser: _browserTools(),
-      ToolDomains.backgroundJobs: _jobTools(),
+      ToolDomains.backgroundJobs: [..._jobTools(), ..._workflowTools()],
       ToolDomains.dynamicUi: [..._dynamicUiTools(), ..._collectionTools()],
       ToolDomains.behaviorRules: _behaviorTools(),
       ToolDomains.phone: _phoneTools(),
       ToolDomains.screen: _screenTools(),
       ToolDomains.web: _webTools(),
+      ToolDomains.integrations: _apiTools.build(),
     };
     byDomain.forEach((domain, tools) {
       for (final tool in tools) {
@@ -709,6 +746,17 @@ class ToolRegistry {
       }
     });
   }
+
+  // ------------------------------------------------------------ workflows --
+
+  List<AgentTool> _workflowTools() => WorkflowTools(
+        skills: workflowSkills,
+        // Looked up at call time: the registry is still being filled when
+        // these tools are built.
+        toolExists: _tools.containsKey,
+        domainOf: (tool) => _domainByTool[tool],
+        apiConnections: apiConnections,
+      ).build();
 
   // ------------------------------------------------------------ follow-up --
 
@@ -3359,7 +3407,12 @@ class ToolRegistry {
           '(fetch new mail from IMAP accounts), message_sync (take in '
           'chat messages captured from WhatsApp and other messaging '
           'apps), calendar_sync (import '
-          'device calendar events). Your saved behavior rules apply to '
+          'device calendar events), workflow (runs the saved workflow '
+          'named in "workflow" exactly as saved - use this, not '
+          'agent_task, to put a saved workflow on a schedule; its '
+          'outbound_grants must be exactly what its steps send, and a '
+          'wrong list is refused with the right one). Your saved behavior '
+          'rules apply to '
           'agent_task runs exactly as they do in chat, and the run is '
           'unattended: nothing that needs the user\'s confirmation can '
           'happen in it - EXCEPT an outbound action the user scheduled '
@@ -3382,7 +3435,14 @@ class ToolRegistry {
               'email_sync',
               'message_sync',
               'calendar_sync',
+              'workflow',
             ],
+          },
+          'workflow': {
+            'type': 'string',
+            'description':
+                'For workflow jobs: the name of the saved workflow '
+                '(list_workflows), e.g. "chase_overdue_invoices".',
           },
           'instructions': {
             'type': 'string',
@@ -3422,7 +3482,10 @@ class ToolRegistry {
             'description':
                 'Outbound tools this job may use without a '
                 'user present: send_sms, place_call, send_whatsapp, '
-                'send_email, reply_to_chat. ONLY when the user '
+                'send_email, reply_to_chat - or one write operation of a '
+                'connected system as "send_api_request:<connection>.'
+                '<operation>" (e.g. "send_api_request:erp.send_invoice"; '
+                'never bare send_api_request). ONLY when the user '
                 'explicitly asked for that action on a schedule, and '
                 'only the exact tool(s) needed - the user confirms the '
                 'grant when this job is created and sees it on the Jobs '
@@ -3568,18 +3631,65 @@ class ToolRegistry {
         // A grant may only name an outbound tool: anything else listed
         // here is dropped rather than stored, so a grant can never
         // become a back door for a delete or a rule change.
-        final grants = toolList('outbound_grants')
-            .where(
-              (tool) =>
-                  CapabilityGate.capabilityOf(tool) ==
-                      ToolCapability.outbound &&
-                  _tools.containsKey(tool),
-            )
-            .toSet();
+        //
+        // A grant may also name one target of a multi-target tool -
+        // `send_api_request:erp.send_invoice` - which is the form a
+        // scheduled workflow should use: a bare `send_api_request` would let
+        // the job write anything in any connected system.
+        final grants = toolList('outbound_grants').where((grant) {
+          final tool = JobPermissions.grantTool(grant);
+          if (CapabilityGate.capabilityOf(tool) != ToolCapability.outbound ||
+              !_tools.containsKey(tool)) {
+            return false;
+          }
+          return grant == tool ||
+              RegExp(r'^[a-z_]+:[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$')
+                  .hasMatch(grant);
+        }).toSet();
+        // A workflow job runs a saved workflow by name, so what it may send
+        // is read from the workflow's own steps rather than trusted to the
+        // list above: the list must cover them (so the grants are in what
+        // the user approves) and is cut down to them (so it is no wider).
+        String? workflowName;
+        var workflowGrants = grants;
+        var workflowWarnings = const <String>[];
+        if (jobType == 'workflow') {
+          workflowName = '${input['workflow'] ?? ''}'
+              .trim()
+              .toLowerCase()
+              .replaceAll(RegExp(r'\s+'), '_');
+          final workflow = workflowName.isEmpty
+              ? null
+              : await workflowSkills.getLatestByName(workflowName);
+          if (workflow == null) {
+            return ToolResult.fail(
+              workflowName.isEmpty
+                  ? 'workflow jobs need "workflow": the name of the saved '
+                      'workflow (see list_workflows).'
+                  : 'There is no enabled workflow named "$workflowName". '
+                      'Check list_workflows.',
+            );
+          }
+          final plan = await WorkflowGrantPlan.of(workflow,
+              connections: apiConnections);
+          final missing = plan.missingFrom(grants);
+          if (missing.isNotEmpty) {
+            return ToolResult.fail(
+              'This workflow sends or changes things with: '
+              '${missing.join(', ')}. A scheduled run cannot do that '
+              'without a grant, so set outbound_grants to exactly '
+              '${jsonEncode(plan.grants.toList()..sort())} and tell the '
+              'user what the job will be allowed to do before asking them '
+              'to approve it.',
+            );
+          }
+          workflowGrants = plan.grants;
+          workflowWarnings = plan.warnings;
+        }
         final permissions = JobPermissions(
           allowedTools: toolList('allowed_tools'),
           blockedTools: toolList('blocked_tools'),
-          outboundGrants: grants,
+          outboundGrants: workflowGrants,
         );
         final behaviorMode =
             ScheduledJob.behaviorModes.contains(input['behavior_mode'])
@@ -3596,9 +3706,10 @@ class ToolRegistry {
           name: input['name'] as String,
           jobType: jobType,
           scheduleRule: scheduleRule,
-          description: instructions.isNotEmpty
-              ? instructions
-              : input['description'] as String?,
+          description: workflowName ??
+              (instructions.isNotEmpty
+                  ? instructions
+                  : input['description'] as String?),
           permissions: permissions,
           behaviorMode: behaviorMode,
           behaviorSnapshot: snapshot,
@@ -3611,7 +3722,14 @@ class ToolRegistry {
               : 'run_once_now',
           muteNotifications: input['mute_notifications'] == true,
         );
-        return ToolResult.ok(job.toAgentJson());
+        return ToolResult.ok({
+          ...job.toAgentJson(),
+          if (workflowName != null) ...{
+            'workflow': workflowName,
+            'may_do_unattended': workflowGrants.toList()..sort(),
+            if (workflowWarnings.isNotEmpty) 'warnings': workflowWarnings,
+          },
+        });
       },
     ),
     AgentTool(

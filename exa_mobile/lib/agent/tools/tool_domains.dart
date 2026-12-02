@@ -32,6 +32,10 @@ class ToolDomains {
   /// The public internet: searching it and reading pages by address.
   static const String web = 'web';
 
+  /// The user's connected business systems (ERP, CRM, accounting) reached
+  /// through their APIs.
+  static const String integrations = 'integrations';
+
   /// Domains the router (and `expand_tools`) may select, with the one-line
   /// descriptions the model sees when choosing.
   static const Map<String, String> selectable = {
@@ -50,10 +54,11 @@ class ToolDomains {
         'later, listing, reading, deleting',
     browser: 'pages and tabs open in the in-app browser, or pages the user '
         'shared to Exa',
-    backgroundJobs: 'workflows and automations that run on a schedule - '
-        'recurring background jobs (daily summaries, reviews, syncs, '
-        '"send this email every morning", "each Friday, summarize my '
-        'week"), and listing or changing the ones that exist',
+    backgroundJobs: 'workflows and automations - saved multi-step '
+        'workflows the user can run by name, and recurring background jobs '
+        '(daily summaries, reviews, syncs, "send this email every morning", '
+        '"each Friday, summarize my week"), and listing or changing the ones '
+        'that exist',
     dynamicUi: 'build custom app screens, views, and dashboards - and '
         'whole small features with their own data (a note-taking app, an '
         'expense log, a tracker), via collections and records',
@@ -68,6 +73,10 @@ class ToolDomains {
     web: 'search the internet and read web pages - for questions you '
         'cannot answer from memory or the user\'s data, and anything '
         'current (news, prices, opening hours, results, weather)',
+    integrations: "the user's connected business systems (ERP, CRM, "
+        'accounting, stock) through their APIs - invoices, quotes, orders, '
+        'customers, products, payments: looking them up, creating, '
+        'updating, sending or deleting them',
   };
 
   /// One domain per line, `name: description` — used in the router prompt

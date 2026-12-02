@@ -14,6 +14,7 @@ import '../features/settings/accounts_screen.dart';
 import '../features/settings/ai_provider_screen.dart';
 import '../features/settings/audit_screen.dart';
 import '../features/settings/behaviors_screen.dart';
+import '../features/settings/business_systems_screen.dart';
 import '../features/settings/browser_context_screen.dart';
 import '../features/settings/chat_apps_screen.dart';
 import '../features/settings/device_admin_screen.dart';
@@ -25,6 +26,7 @@ import '../features/settings/mail_accounts_screen.dart';
 import '../features/settings/memory_screen.dart';
 import '../features/settings/overlay_settings_screen.dart';
 import '../features/settings/voice_settings_screen.dart';
+import '../features/settings/workflows_screen.dart';
 import '../features/settings/pending_approvals_screen.dart';
 import '../features/settings/permissions_screen.dart';
 import '../features/settings/phone_access_screen.dart';
@@ -145,6 +147,23 @@ final routerProvider = Provider<GoRouter>((ref) {
                 GoRoute(
                   path: 'accounts',
                   builder: (context, state) => const AccountsScreen(),
+                ),
+                GoRoute(
+                  path: 'business-systems',
+                  builder: (context, state) =>
+                      const BusinessSystemsScreen(),
+                  routes: [
+                    GoRoute(
+                      path: ':id',
+                      builder: (context, state) => BusinessSystemDetailScreen(
+                        connectionId: state.pathParameters['id']!,
+                      ),
+                    ),
+                  ],
+                ),
+                GoRoute(
+                  path: 'workflows',
+                  builder: (context, state) => const WorkflowsScreen(),
                 ),
                 GoRoute(
                   path: 'permissions',

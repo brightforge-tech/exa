@@ -36,7 +36,11 @@ enum WriteEffect {
   jobModify,
   collectionDefine,
   recordCreate,
-  recordUpdate;
+  recordUpdate,
+
+  /// A create, change or send in a connected business system. Never in the
+  /// unattended default: a job gets it only through an outbound grant.
+  apiWrite;
 
   String get wireName => switch (this) {
         taskCreate => 'task.create',
@@ -66,6 +70,7 @@ enum WriteEffect {
         collectionDefine => 'collection.define',
         recordCreate => 'record.create',
         recordUpdate => 'record.update',
+        apiWrite => 'api.write',
       };
 
   static WriteEffect? fromWireName(String name) {
@@ -286,8 +291,10 @@ class WriteScope {
     final grants = json is Map ? json['outbound_grants'] : null;
     if (grants is! List || grants.isEmpty || !base.enforced) return base;
     final widened = {...base.allowedEffects};
-    for (final tool in grants.whereType<String>()) {
-      final effect = effectOf(tool, const {});
+    for (final grant in grants.whereType<String>()) {
+      // A targeted grant (`send_api_request:erp.send_invoice`) widens by its
+      // tool's effect; the gate is what keeps it to the one target.
+      final effect = effectOf(grant.split(':').first, const {});
       if (effect != null) widened.add(effect);
     }
     if (widened.length == base.allowedEffects.length) return base;
@@ -349,6 +356,7 @@ class WriteScope {
       'define_collection' => WriteEffect.collectionDefine,
       'add_record' => WriteEffect.recordCreate,
       'update_record' => WriteEffect.recordUpdate,
+      'send_api_request' => WriteEffect.apiWrite,
       _ => null,
     };
   }

@@ -10,6 +10,8 @@ import '../../agent/behaviors/output_validator.dart';
 import '../../agent/models/tool_execution_record.dart';
 import '../../agent/orchestrator/agent_orchestrator.dart';
 import '../../agent/services/response_gateway.dart';
+import '../../agent/skills/workflow_grants.dart';
+import '../../agent/skills/workflow_skill_repository.dart';
 import '../../agent/security/write_scope.dart';
 import '../../agent/tools/tool_failure.dart';
 import '../../agent/behaviors/trigger_firing_ledger.dart';
@@ -278,6 +280,7 @@ class JobRunner {
         'daily_summary' => _runDailySummary(useAi: false),
         'daily_review' => _runDailyReview(),
         'agent_task' => _runAgentTask(job),
+        'workflow' => _runWorkflow(job),
         'task_cleanup' => _runTaskCleanup(job),
         'email_sync' => _runEmailSync(job),
         'message_sync' => _runMessageSync(job),
@@ -470,6 +473,62 @@ class JobRunner {
     return summary;
   }
 
+  /// Runs the saved workflow a `workflow` job names, as an unattended turn
+  /// with that workflow already chosen - deterministic steps run exactly as
+  /// saved, a guided workflow's recipe is given to the model.
+  ///
+  /// The workflow is looked up by name on every run, so an edit (a new
+  /// version) is picked up without touching the job. A workflow that has
+  /// been removed fails the run with a reason that says so: quietly
+  /// improvising the task instead is exactly what naming it is meant to
+  /// prevent.
+  Future<String> _runWorkflow(ScheduledJob job) async {
+    final name = job.workflowName;
+    if (name == null) {
+      throw StateError(
+          'This job does not say which workflow to run. Edit it and pick '
+          'one.');
+    }
+    final workflow =
+        await WorkflowSkillRepository(_db).getLatestByName(name);
+    if (workflow == null) {
+      throw StateError(
+          "The workflow '${name.replaceAll('_', ' ')}' no longer exists or "
+          'is switched off (Settings > Workflows). Re-create it, or delete '
+          'this job.');
+    }
+    // A workflow edited after the job was scheduled may have gained a step
+    // the job has no grant for. The run still goes ahead - that step is
+    // refused and reported - but the reason belongs where the user looks
+    // when a job misbehaves.
+    final plan = await WorkflowGrantPlan.of(workflow);
+    final missing = plan.missingFrom(
+        JobPermissions.decode(job.permissionsJson).outboundGrants);
+    if (missing.isNotEmpty) {
+      await diagnostics.warn(
+        code: 'WORKFLOW_JOB_MISSING_GRANT',
+        message: "'${job.name}' runs a workflow that now needs "
+            '${missing.join(', ')}, which this job was not granted. Those '
+            'steps will be skipped until the job is saved again on the Jobs '
+            'screen, which grants what the workflow now uses.',
+        context: {'job_id': job.id, 'workflow': name},
+      );
+    }
+    final summary = await _runAgentTurn(
+      'Run the ${name.replaceAll('_', ' ')} workflow: '
+      '${workflow.description}',
+      title: job.name,
+      job: job,
+      workflowName: name,
+    );
+    if (summary == null) {
+      throw StateError(
+          'No AI provider is available for background runs. Add an API key '
+          'or a local endpoint in Settings > AI provider.');
+    }
+    return summary;
+  }
+
   /// Whether an agent task works on captured chat messages: it waits for
   /// them, its allow-list names a chat-reading tool, or its instructions
   /// talk about chats. Used to transcribe voice notes before the model reads.
@@ -550,6 +609,7 @@ class JobRunner {
     int notificationId = 90003,
     ScheduledJob? job,
     String? reasoningEffort,
+    String? workflowName,
   }) async {
     final orchestrate = orchestratorFactory;
     if (orchestrate == null) {
@@ -597,6 +657,7 @@ class JobRunner {
           behaviorSnapshot: _snapshotFor(job),
           skipBehaviors: job?.behaviorMode == 'none',
           assistantMeta: {'source': 'scheduled_job', 'job_title': title},
+          workflowName: workflowName,
         ),
       );
       final summary = result.assistantText.trim();

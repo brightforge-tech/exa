@@ -280,6 +280,11 @@ class ExternalContentGuard {
     // least trusted text Exa reads.
     'web_search': 'web',
     'read_web_page': 'web',
+    // A business system holds text other people typed - a customer's note
+    // on an order, a supplier's name. Labelled like email unless the user
+    // marked the connection trusted (ToolRegistry checks that per call).
+    'query_api': 'api',
+    'send_api_request': 'api',
   };
 
   /// The source label for a tool's output, or null when the tool returns
@@ -338,6 +343,14 @@ class ExternalContentGuard {
     'notes',
     'excerpt',
     'title',
+    // Business records from connected systems (ERP, CRM): where a customer
+    // or supplier gets to type, it is usually one of these.
+    'note',
+    'memo',
+    'comment',
+    'comments',
+    'remarks',
+    'instructions',
   };
 
   static bool _freeTextKey(String? key) =>

@@ -64,6 +64,19 @@ class ToolLabels {
     'resolve_follow_up': ('Settled a question', 'settle a saved question'),
     'web_search': ('Searched the web', 'search the web'),
     'read_web_page': ('Read web page', 'read a web page'),
+    'list_api_operations':
+        ('Checked connected systems', 'look up a connected system'),
+    'query_api': ('Looked up records', 'look something up in a connected '
+        'system'),
+    'send_api_request':
+        ('Updated connected system', 'create, change or send something in a '
+            'connected system'),
+    'delete_api_record':
+        ('Deleted in connected system', 'delete something in a connected '
+            'system'),
+    'list_workflows': ('Listed workflows', 'list saved workflows'),
+    'create_workflow': ('Saved workflow', 'save a workflow'),
+    'delete_workflow': ('Removed workflow', 'remove a saved workflow'),
     'create_task': ('Created task', 'create a task'),
     'update_task': ('Updated task', 'update a task'),
     'complete_task': ('Completed task', 'mark a task done'),
@@ -144,6 +157,14 @@ class ToolLabels {
   /// chat messages". Unknown tools fall back to their name with the
   /// underscores read as spaces, which is at least pronounceable.
   static String describe(String toolName) {
+    // A targeted grant: `send_api_request:erp.send_invoice`.
+    final colon = toolName.indexOf(':');
+    if (colon > 0) {
+      final target = toolName.substring(colon + 1).replaceAll('_', ' ');
+      return toolName.startsWith('send_api_request')
+          ? 'run "$target"'
+          : '${describe(toolName.substring(0, colon))} ($target)';
+    }
     final known = _labels[toolName];
     if (known != null) return known.$2;
     return _words(toolName);

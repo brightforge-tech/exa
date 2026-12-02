@@ -145,9 +145,19 @@ class WorkflowSkill {
       ? '(no fixed steps)'
       : steps
           .map((step) =>
-              '${step.name} [${step.toolName}]'
+              '${step.name} [${step.toolName}${_targetOf(step)}]'
               '${step.condition != null ? ' when ${step.condition}' : ''}')
           .join(' -> ');
+
+  /// ` erp.send_invoice` for a step that calls a connected system: the
+  /// tool name alone (`send_api_request`) does not say what the step does.
+  static String _targetOf(SkillStep step) {
+    final connection = step.argumentTemplate['connection'];
+    final operation = step.argumentTemplate['operation'];
+    return connection is String && operation is String
+        ? ' $connection.$operation'
+        : '';
+  }
 }
 
 /// A successful skill match: which skill, how confident, and the inputs the

@@ -246,7 +246,35 @@ class JobPermissions {
       allowedTools.isEmpty && blockedTools.isEmpty && outboundGrants.isEmpty;
 
   /// Whether [tool] may act outbound in an unattended run.
-  bool grantsOutbound(String tool) => outboundGrants.contains(tool);
+  ///
+  /// A grant may name a tool outright (`send_sms`) or one target of a tool
+  /// that reaches many - `send_api_request:erp.send_invoice` lets a job send
+  /// invoices and nothing else through the ERP. A bare `send_api_request`
+  /// grant covers every write operation of every connected system, which is
+  /// why `create_scheduled_job` asks for the narrow form.
+  bool grantsOutbound(String tool,
+      [Map<String, Object?> arguments = const {}]) {
+    if (outboundGrants.contains(tool)) return true;
+    final target = grantTargetOf(tool, arguments);
+    return target != null && outboundGrants.contains('$tool:$target');
+  }
+
+  /// The `connection.operation` a call of a multi-target tool aims at, or
+  /// null for every other tool.
+  static String? grantTargetOf(String tool, Map<String, Object?> arguments) {
+    if (!_targetedTools.contains(tool)) return null;
+    final connection = '${arguments['connection'] ?? ''}'.trim().toLowerCase();
+    final operation = '${arguments['operation'] ?? ''}'.trim().toLowerCase();
+    if (connection.isEmpty || operation.isEmpty) return null;
+    return '$connection.$operation';
+  }
+
+  /// Tools whose grants can be narrowed to one target.
+  static const _targetedTools = {'send_api_request'};
+
+  /// The tool a grant names: `send_api_request:erp.send_invoice` ->
+  /// `send_api_request`.
+  static String grantTool(String grant) => grant.split(':').first;
 
   Map<String, Object?> toJson() => {
         if (allowedTools.isNotEmpty) 'allowed_tools': allowedTools.toList(),
@@ -438,6 +466,22 @@ class CapabilityGate {
     'resolve_follow_up': ToolCapability.localWrite,
     'web_search': ToolCapability.read,
     'read_web_page': ToolCapability.read,
+    // Connected business systems (an ERP, a CRM). One tool per effect, so
+    // the class here is true of every call: the registry refuses an
+    // operation whose user-set effect does not match the tool it came
+    // through. A read leaves the phone but changes nothing; a write creates,
+    // changes or sends something in a system other people work in (an
+    // invoice reaches a customer), so it is outbound - asked for in chat,
+    // refused unattended unless a job was granted that one operation.
+    'list_api_operations': ToolCapability.read,
+    'query_api': ToolCapability.read,
+    'send_api_request': ToolCapability.outbound,
+    'delete_api_record': ToolCapability.destructive,
+    // Saved workflows change what Exa will do when a phrase is said later,
+    // the same way a behaviour rule does.
+    'list_workflows': ToolCapability.read,
+    'create_workflow': ToolCapability.selfModifying,
+    'delete_workflow': ToolCapability.selfModifying,
   };
 
   /// An unknown tool is assumed to be as dangerous as the strictest class
@@ -491,7 +535,7 @@ class CapabilityGate {
     // approve this" - they are "we do not know / do not trust who asked".
     final granted = capability == ToolCapability.outbound &&
         effective.refusal == CapabilityRefusal.unattended &&
-        jobPermissions.grantsOutbound(tool);
+        jobPermissions.grantsOutbound(tool, arguments);
     if (!effective.allows(capability) && !granted) {
       return CapabilityDecision.denied(
         effective.refusal.code,
@@ -646,6 +690,21 @@ class CapabilityContext {
 
   /// Full autonomy: confirmation-gated tools run without asking.
   bool get autoApproveConfirmations => autonomy.isFull;
+
+  /// Whether the confirmation for this call was given in advance, when the
+  /// user approved the scheduled job that grants it.
+  ///
+  /// A scheduled run has nobody to ask, so without this every
+  /// confirmation-gated tool was declined before the capability gate ever
+  /// looked at the job's grant - in guarded mode "text Mum every Friday"
+  /// could never send. Only a plain unattended run qualifies (not one
+  /// narrowed to read-only or the lock screen), only for an outbound tool,
+  /// and only for exactly what was granted; the gate still runs on the call.
+  bool preApprovedByGrant(String tool, Map<String, Object?> arguments) =>
+      isUnattended &&
+      (policy == null || policy!.refusal == CapabilityRefusal.unattended) &&
+      CapabilityGate.capabilityOf(tool) == ToolCapability.outbound &&
+      jobPermissions.grantsOutbound(tool, arguments);
 
   /// Full autonomy: the per-domain switches in Settings > Agent permissions
   /// are not applied.

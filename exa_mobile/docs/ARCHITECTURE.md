@@ -779,6 +779,175 @@ statement.
 
 ---
 
+## 4.3 Connected business systems and workflows
+
+A business can connect its ERP, CRM or accounting system (Settings >
+Business systems) and Exa works in it: look up invoices, create a quote,
+send an invoice, void an order - and save multi-step **workflows** around
+those operations.
+
+```
+data/models/api_connection.dart          connection, operation, param, effect
+data/repositories/api_connection_repository.dart   rows + secrets (secure storage)
+services/api/api_connector.dart          builds and sends one request
+services/api/openapi_importer.dart       OpenAPI 3 / Swagger 2, JSON or YAML
+agent/tools/api_tools.dart               the four integrations tools
+agent/tools/workflow_tools.dart          create / list / delete workflows
+agent/services/connected_systems.dart    turn-context block + mention check
+features/settings/business_systems_screen.dart, workflows_screen.dart
+```
+
+### Operations are data, not tools
+
+A connection (`api_connections`, schema v27) has a base URL, an auth scheme
+and a slug the agent uses (`erp`). Its operations (`api_operations`) are
+usually imported from the system's OpenAPI spec - nobody types in two
+hundred endpoints - or added by hand. They are **not** registered as tools:
+one tool per endpoint would put hundreds of schemas in front of the model
+and outgrow every small context window. Instead there are four fixed tools in
+the `integrations` domain:
+
+| Tool | Capability | Runs operations whose effect is |
+|---|---|---|
+| `list_api_operations` | read | - (systems, then operations, then one operation in full; `search` narrows) |
+| `query_api` | read | `read` - no confirmation |
+| `send_api_request` | outbound, confirms | `write` - create, change, send |
+| `delete_api_record` | destructive, confirms | `delete` |
+
+**One tool per effect is what keeps the gate honest.** `CapabilityGate`
+classifies by tool name. A single `call_api` would have to be classified by
+its worst case, making every read ask for approval, or by its best, making
+every write silent. Split by effect, each tool's class is true of every call,
+because each refuses an operation of any other effect ("'send_invoice' is a
+write operation. Call it with send_api_request"). The effect is derived from
+the HTTP method on import (GET read, DELETE delete, anything else write) and
+the user can override it per operation - a search done with POST is a read.
+The user's classification is the one enforced.
+
+**The model never supplies an address, a method or a secret.** It names a
+connection, an operation, `params` and `body`. The connector builds the URL
+from the stored base URL and path (each `{param}` percent-encoded, so a value
+cannot add a path segment), rejects unknown or missing parameters with the
+list of valid ones (the rejection is how the model learns the shape), and
+never lets a header parameter overwrite `Authorization`/`Cookie`/`Host`.
+Secrets live in secure storage under the connection id (`ApiSecretStore`),
+never in SQLite and never in a tool result. Responses are capped (2 MB read,
+12k characters returned, lists trimmed to whole items with a note to page).
+An HTTP error is a failed tool result with a status-specific hint (401: do not
+retry, tell the user; 422: fix the body), not an exception.
+
+### Trust
+
+Data from a connected system is outside content by default (`'api'` in
+`ExternalContentGuard.externalContentTools`): a customer can type into an
+order note. So it is labelled, directive-shaped lines in record fields
+(`note`, `memo`, `comment`...) are marked, and a scheduled run that has
+read it cannot then write. A connection the user marks **trusted** is their
+own system of record: its answers are app state, and a scheduled workflow may
+read it and act on what it read - within its grants.
+
+### Grants narrowed to one operation
+
+`send_api_request` reaches every write of every connected system, so a bare
+grant for it is far wider than "text Mum every Friday". `JobPermissions`
+therefore accepts a **targeted grant**, `send_api_request:erp.send_invoice`:
+`grantsOutbound(tool, arguments)` matches it against the call's
+`connection.operation`. `create_scheduled_job` keeps only well-formed
+targets and its description asks for that form. `WriteScope.forJob` widens a
+job's scope by the targeted tool's effect (`api.write`), which is absent from
+the unattended default. Deletes cannot be granted at all.
+
+### Workflows are user-owned skills
+
+A workflow is a `WorkflowSkill` with `is_system_skill = 0`, created by
+`create_workflow` (self-modifying, confirms). Nothing new runs it: the
+`SkillMatcher` already matches trigger phrases and "run <name>", the
+`SkillExecutor` already runs deterministic steps through
+`ToolRegistry.execute` (so every gate and confirmation applies per step).
+`create_workflow` validates what would otherwise fail
+silently at run time: unknown tools, a `{{ref}}` to a step that is not
+earlier (or `{{item}}` without `for_each`), an API step whose operation does
+not exist or has the wrong effect, and inputs on a deterministic workflow
+(the matcher extracts none). Saving under an existing name inserts the next
+version. Removing disables **every** version, because the matcher runs the
+newest *enabled* one and switching off only the newest would resurrect the
+one before it.
+
+`SkillExecutor` unwraps the content-trust envelope before storing a step
+result. The envelope is added only when outside content contained a
+directive-shaped line, so without this `find.result.data` resolved on one run
+and was silently empty on the next, depending on what a customer typed.
+
+### Workflow jobs: the schedule names the workflow
+
+A `workflow` job (`ScheduledJob.types`) runs one saved workflow on a
+schedule. It keeps the workflow's name in `description`, the field that holds
+an `agent_task`'s instructions, so no migration was needed
+(`ScheduledJob.workflowName`). It was first done as an `agent_task` whose
+instructions said "Run the X workflow", which left the link to phrase
+matching: rename the workflow, or save another with a similar trigger, and
+the job quietly improvised the task instead. Now:
+
+- `JobRunner._runWorkflow` looks the workflow up by name **on every run**, so
+  a new version is picked up without touching the job. If it has been removed
+  or switched off, the run fails with a reason that says so ("no longer
+  exists ... re-create it, or delete this job"), and after `max_attempts` the
+  user gets the usual "isn't running" notice.
+- The turn runs with `AgentOrchestrator.run(workflowName:)`, which sets the
+  skill match directly (confidence 1.0, `matchSource: scheduled_workflow`)
+  instead of asking the matcher, and adds the workflow's domains. A
+  deterministic workflow then runs in the `SkillExecutor` exactly as saved,
+  and a guided one gets its recipe in the prompt.
+- **The grants come from the workflow.** `WorkflowGrantPlan.of` reads the
+  steps: each outbound step needs a grant, targeted where the step names a
+  target (`send_api_request:erp.send_invoice`); destructive, self-modifying
+  and purchase steps can never be granted and are listed as skipped; a read
+  from an untrusted connection followed by a write is flagged, because the
+  external-content gate will refuse the write. `create_scheduled_job` refuses
+  a workflow job whose `outbound_grants` miss one and names the exact list,
+  so the grants are always in the input the user approves. Extra grants are
+  dropped. The Jobs sheet shows the same plan before saving, and saving a
+  workflow job there recomputes its grants. If a workflow is edited and gains
+  a write the job was not granted, the run still goes ahead, that step is
+  refused, and `WORKFLOW_JOB_MISSING_GRANT` says why in Reliability.
+- A deterministic workflow whose conditions skip every step ("no overdue
+  invoices this week") is not an idle model: `ranNothing` is only for runs
+  where the model never started, so it now excludes a turn in which the
+  `SkillExecutor` ran.
+
+The Jobs screen shows "Runs the workflow X" (linking to Workflows), and each
+workflow card lists its schedules with a **Schedule** button that opens the
+job sheet already set to it.
+
+**Grants are approvals.** A scheduled run has nobody to confirm, and the
+confirmation layer (the open loop's `_executeWithConfirmation` and the
+`SkillExecutor`) used to decline every confirmation-gated tool before the
+capability gate looked at the job's grant. In guarded mode that made every
+outbound grant dead - `send_sms`, `send_email` and `send_api_request` all
+require confirmation - and the default full-autonomy mode hid it by approving
+everything. `CapabilityContext.preApprovedByGrant` now treats the grant as the
+confirmation the user gave when they approved the job: only in a plain
+unattended run (not read-only, not the lock screen), only for an outbound
+tool, and only for exactly what was granted. The gate still runs on the call.
+A workflow step marked as needing its own confirmation is never pre-approved.
+
+### Turn awareness
+
+`ConnectedSystemsCatalog` puts the connected systems (name, description,
+operation groups) in the per-turn context, beside the user's features, and a
+request that names a system or one of its groups ("invoice", "quotes") adds
+the `integrations` domain and the four tools whatever the router chose.
+
+Not yet: OAuth 2 flows (client-credentials or authorization-code - today a
+long-lived token or API key is pasted in), multipart uploads (skipped on
+import), pagination helpers, and a "run now" button on the Workflows screen.
+A workflow job always goes through the orchestrator, so even a deterministic
+one needs an AI provider for routing and the closing message, though its
+steps never ask the model anything.
+Tests: `api_integration_test.dart`, `workflow_job_test.dart`.
+
+---
+
 ## 5. Security model
 
 `agent/security/capability_policy.dart`.
@@ -2108,6 +2277,8 @@ gate protects nothing.
 | **A provider** | Implement `AiClient` — or extend `OpenAiCompatibleClient` if it speaks chat-completions, which leaves only the endpoint, headers and name — declare `contextWindow` and capability flags, wire it into `_selectClient`, `JobRunner._selectJobAi`, `openAiSession`, and the Settings > AI provider screen. A provider that only some of those know about works in chat and silently does nothing in the background |
 | **A migration** | Bump `_dbVersion`, add `_applyVN`, call it from `onUpgrade` *and* `_onCreate`, tolerate missing tables, extend `migration_test.dart` |
 | **A tool that reads outside content** | Add it to `ExternalContentGuard.externalContentTools` with its source label, or its payload is treated as trusted app state |
+| **A business system** | Nothing in code: Settings > Business systems, import its OpenAPI spec. Mark operations read/write/delete there (§4.3) |
+| **A workflow** | Ask Exa ("make a workflow that ..."); it is stored as a user skill. A built-in one goes in `skill_registry.dart` like any skill |
 | **A tool that writes** | Map it in `WriteScope.effectOf`; an unmapped write is invisible to the scope and to the per-run caps |
 | **A creating tool whose records need provenance** | Add it to `ProvenanceRepository.tablesByTool` |
 | **A deterministic confirmation** | Add a case to `DeterministicRenderer._renderSingle` and declare which `ResponseOutputType`s it satisfies |

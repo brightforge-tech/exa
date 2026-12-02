@@ -153,8 +153,11 @@ String buildSystemPrompt({
         'text), name that tool in outbound_grants, or every send is '
         'refused in the background. Before creating it, tell the user in '
         'one or two lines what will run, when, and what it sends, so '
-        'their approval is informed. Use list_scheduled_jobs to answer '
-        'what workflows exist.')
+        'their approval is informed. To put a saved workflow '
+        '(create_workflow) on a schedule, use job_type workflow with its '
+        'name instead of agent_task, and pass on any warnings the result '
+        'carries. Use list_scheduled_jobs and list_workflows to answer '
+        'what exists.')
     ..writeln('- The in-app browser: you can read '
         'what the user has open in the in-app browser: '
         'list_browser_tabs shows their open tabs, and '

@@ -5,6 +5,10 @@ import 'package:intl/intl.dart';
 
 import '../../agent/security/capability_policy.dart';
 import '../../agent/services/tool_labels.dart';
+import '../../agent/skills/models/workflow_skill.dart';
+import '../../agent/skills/workflow_grants.dart';
+import '../../agent/skills/workflow_skill_repository.dart';
+import '../../agent/tools/workflow_tools.dart';
 import '../../data/models/scheduled_job.dart';
 import '../../shared/providers.dart';
 import '../../shared/theme/exa_theme.dart';
@@ -36,7 +40,7 @@ class JobsScreen extends ConsumerWidget {
         ],
       ),
       floatingActionButton: FloatingActionButton(
-        onPressed: () => _showJobSheet(context, ref),
+        onPressed: () => showJobSheet(context, ref),
         child: const Icon(Icons.add_task),
       ),
       body: jobsAsync.when(
@@ -86,9 +90,31 @@ class JobsScreen extends ConsumerWidget {
     return TimeOfDay(hour: hour, minute: minute);
   }
 
-  /// Creates a job, or edits [existing] in place.
-  static Future<void> _showJobSheet(BuildContext context, WidgetRef ref,
-      {ScheduledJob? existing}) async {
+  /// Creates a job, or edits [existing] in place. [workflowName] opens a
+  /// new job already set to run that saved workflow.
+  static Future<void> showJobSheet(BuildContext context, WidgetRef ref,
+      {ScheduledJob? existing, String? workflowName}) async {
+    // Saved workflows a job can run, and what the chosen one would be
+    // allowed to do unattended - worked out from its steps, shown before
+    // the job is saved, and stored as the job's grants.
+    final workflows = <WorkflowSkill>[
+      for (final workflow in await WorkflowTools.latestVersions(
+          WorkflowSkillRepository(ref.read(appDatabaseProvider))))
+        if (workflow.isEnabled) workflow,
+    ];
+    Future<WorkflowGrantPlan?> planFor(String? name) async {
+      for (final workflow in workflows) {
+        if (workflow.name == name) {
+          return WorkflowGrantPlan.of(workflow,
+              connections: ref.read(apiConnectionRepositoryProvider));
+        }
+      }
+      return null;
+    }
+
+    String? workflowChoice = existing?.workflowName ?? workflowName;
+    WorkflowGrantPlan? workflowPlan = await planFor(workflowChoice);
+    if (!context.mounted) return;
     final isEdit = existing != null;
     final rule = existing?.scheduleRule ?? const {};
     final nameController =
@@ -100,7 +126,8 @@ class JobsScreen extends ConsumerWidget {
     // one the moment its owner opened this sheet.
     final intervalController = TextEditingController(
         text: '${(rule['minutes'] as int?) ?? 30}');
-    String jobType = existing?.jobType ?? 'daily_summary';
+    String jobType = existing?.jobType ??
+        (workflowName != null ? 'workflow' : 'daily_summary');
     String frequency = switch (rule['type']) {
       'weekly' => 'weekly',
       'interval' => 'interval',
@@ -123,7 +150,11 @@ class JobsScreen extends ConsumerWidget {
       isScrollControlled: true,
       builder: (sheetContext) => Padding(
         padding: EdgeInsets.only(
-            bottom: MediaQuery.of(sheetContext).viewInsets.bottom),
+            bottom: MediaQuery.of(sheetContext).viewInsets.bottom.clamp(
+              // Clear the system navigation bar too, or the last
+              // button sits under it on 3-button navigation.
+              MediaQuery.of(sheetContext).viewPadding.bottom,
+              double.infinity)),
         child: StatefulBuilder(
           builder: (sheetContext, setSheetState) => Padding(
             padding: const EdgeInsets.all(16),
@@ -166,10 +197,50 @@ class JobsScreen extends ConsumerWidget {
                     DropdownMenuItem(
                         value: 'calendar_sync',
                         child: Text('Import device calendar')),
+                    DropdownMenuItem(
+                        value: 'workflow',
+                        child: Text('Run a saved workflow')),
                   ],
                   onChanged: (value) =>
                       setSheetState(() => jobType = value ?? jobType),
                 ),
+                if (jobType == 'workflow') ...[
+                  const SizedBox(height: 8),
+                  if (workflows.isEmpty)
+                    const Text(
+                      'No saved workflows yet. Ask Exa to make one ("make a '
+                      'workflow that ..."), then schedule it here.',
+                    )
+                  else
+                    DropdownButtonFormField<String>(
+                      initialValue: workflows
+                              .any((w) => w.name == workflowChoice)
+                          ? workflowChoice
+                          : null,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                          labelText: 'Workflow',
+                          border: OutlineInputBorder()),
+                      items: [
+                        for (final workflow in workflows)
+                          DropdownMenuItem(
+                            value: workflow.name,
+                            child: Text(workflow.name.replaceAll('_', ' ')),
+                          ),
+                      ],
+                      onChanged: (value) async {
+                        final plan = await planFor(value);
+                        setSheetState(() {
+                          workflowChoice = value;
+                          workflowPlan = plan;
+                        });
+                      },
+                    ),
+                  if (workflowPlan != null) ...[
+                    const SizedBox(height: 6),
+                    _WorkflowPlanText(plan: workflowPlan!),
+                  ],
+                ],
                 if (jobType == 'agent_task') ...[
                   const SizedBox(height: 8),
                   TextField(
@@ -349,6 +420,12 @@ class JobsScreen extends ConsumerWidget {
                               'run first.')));
                       return;
                     }
+                    if (jobType == 'workflow' &&
+                        (workflowChoice == null || workflowPlan == null)) {
+                      messenger.showSnackBar(const SnackBar(
+                          content: Text('Pick the workflow to run first.')));
+                      return;
+                    }
                     final minutes =
                         int.tryParse(intervalController.text.trim());
                     if (frequency == 'interval' &&
@@ -360,11 +437,32 @@ class JobsScreen extends ConsumerWidget {
                               'the scheduler cannot run more often.')));
                       return;
                     }
-                    final name = nameController.text.trim().isEmpty
-                        ? (jobType == 'agent_task'
-                            ? 'Custom task'
-                            : 'Daily summary')
-                        : nameController.text.trim();
+                    final name = nameController.text.trim().isNotEmpty
+                        ? nameController.text.trim()
+                        : switch (jobType) {
+                            'agent_task' => 'Custom task',
+                            'workflow' => workflowChoice!.replaceAll('_', ' '),
+                            _ => 'Daily summary',
+                          };
+                    // A workflow job is granted exactly what its workflow
+                    // sends; switching a job away from running a workflow
+                    // takes those grants away again.
+                    final previous =
+                        JobPermissions.decode(existing?.permissionsJson);
+                    final permissions = jobType == 'workflow'
+                        ? JobPermissions(
+                            allowedTools: previous.allowedTools,
+                            blockedTools: previous.blockedTools,
+                            outboundGrants: workflowPlan!.grants,
+                          )
+                        : existing?.jobType == 'workflow'
+                            ? JobPermissions(
+                                allowedTools: previous.allowedTools,
+                                blockedTools: previous.blockedTools,
+                              )
+                            : null;
+                    final description =
+                        jobType == 'workflow' ? workflowChoice! : instructions;
                     final timeText =
                         '${time.hour.toString().padLeft(2, '0')}:'
                         '${time.minute.toString().padLeft(2, '0')}';
@@ -400,7 +498,8 @@ class JobsScreen extends ConsumerWidget {
                         name: name,
                         jobType: jobType,
                         // Empty clears it, as on the other edit sheets.
-                        description: instructions,
+                        description: description,
+                        permissions: permissions,
                         scheduleRule: scheduleRule,
                         behaviorMode: behaviorMode,
                         missedRunPolicy: missedRunPolicy,
@@ -411,7 +510,8 @@ class JobsScreen extends ConsumerWidget {
                         name: name,
                         jobType: jobType,
                         description:
-                            instructions.isEmpty ? null : instructions,
+                            description.isEmpty ? null : description,
+                        permissions: permissions ?? JobPermissions.none,
                         scheduleRule: scheduleRule,
                         behaviorMode: behaviorMode,
                         missedRunPolicy: missedRunPolicy,
@@ -599,6 +699,7 @@ class _JobTile extends ConsumerWidget {
           'daily_summary' => Icons.wb_sunny_outlined,
           'daily_review' => Icons.auto_awesome,
           'agent_task' => Icons.smart_toy_outlined,
+          'workflow' => Icons.account_tree_outlined,
           _ => Icons.cleaning_services_outlined,
         },
         color: isActive ? Theme.of(context).colorScheme.primary : Colors.grey,
@@ -618,6 +719,18 @@ class _JobTile extends ConsumerWidget {
       childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
       expandedCrossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (job.workflowName != null)
+          InkWell(
+            onTap: () => context.go('/settings/workflows'),
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Text(
+                'Runs the workflow "${job.workflowName!.replaceAll('_', ' ')}"',
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    decoration: TextDecoration.underline),
+              ),
+            ),
+          ),
         if (job.jobType == 'agent_task' &&
             (job.description?.isNotEmpty ?? false))
           Padding(
@@ -673,7 +786,7 @@ class _JobTile extends ConsumerWidget {
               icon: const Icon(Icons.edit_outlined, size: 18),
               label: const Text('Edit'),
               onPressed: () =>
-                  JobsScreen._showJobSheet(context, ref, existing: job),
+                  JobsScreen.showJobSheet(context, ref, existing: job),
             ),
             TextButton.icon(
               icon: Icon(isActive ? Icons.pause : Icons.play_arrow,
@@ -761,6 +874,41 @@ class _JobTile extends ConsumerWidget {
             );
           },
         ),
+      ],
+    );
+  }
+}
+
+/// What a workflow job will be allowed to do unattended, and what will not
+/// work, in words - shown in the job sheet before the job is saved.
+class _WorkflowPlanText extends StatelessWidget {
+  const _WorkflowPlanText({required this.plan});
+
+  final WorkflowGrantPlan plan;
+
+  @override
+  Widget build(BuildContext context) {
+    final grants = plan.grants.toList()..sort();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          grants.isEmpty
+              ? 'Only reads and local changes - it needs no permission to '
+                  'act on its own.'
+              : 'Saving this lets it, without asking you each time: '
+                  '${grants.map(ToolLabels.describe).join('; ')}.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        for (final warning in plan.warnings)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(warning,
+                style: Theme.of(context)
+                    .textTheme
+                    .bodySmall
+                    ?.copyWith(color: ExaColors.warning)),
+          ),
       ],
     );
   }

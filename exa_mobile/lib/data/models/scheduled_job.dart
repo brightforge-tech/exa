@@ -9,15 +9,26 @@ class ScheduledJob {
     'email_sync',
     'message_sync',
     'calendar_sync',
+    'workflow',
   ];
   static const statuses = ['Active', 'Paused', 'Canceled'];
 
   final String id;
   final String name;
 
-  /// For `agent_task` jobs this is the instruction the agent runs; for the
+  /// For `agent_task` jobs this is the instruction the agent runs; for
+  /// `workflow` jobs it is the name of the saved workflow to run; for the
   /// fixed job types it is just a note.
   final String? description;
+
+  /// The saved workflow a `workflow` job runs, or null for any other type.
+  /// Kept in [description] rather than a column of its own: it plays the
+  /// same part an agent task's instructions do - what to do on each run.
+  String? get workflowName {
+    if (jobType != 'workflow') return null;
+    final name = description?.trim() ?? '';
+    return name.isEmpty ? null : name;
+  }
   final String jobType;
 
   /// JSON rule, e.g. {"type": "daily", "time": "07:30"}.

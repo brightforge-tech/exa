@@ -55,6 +55,7 @@ import '../services/synthesis_policy.dart';
 import '../services/token_calibration.dart';
 import '../services/turn_contract_builder.dart';
 import '../services/turn_verifier.dart';
+import '../services/connected_systems.dart';
 import '../services/user_features.dart';
 import '../skills/models/workflow_skill.dart';
 import '../skills/skill_matcher.dart';
@@ -331,6 +332,7 @@ class AgentOrchestrator {
     bool skipBehaviors = false,
     CapabilityPolicy? policy,
     bool? isolated,
+    String? workflowName,
   }) async {
     final isUnattended = unattended ?? onConfirm == null;
     final isIsolated =
@@ -648,14 +650,26 @@ class AgentOrchestrator {
               ? const {AgentMemoryType.episodic, AgentMemoryType.working}
               : const {},
         );
-        skillMatch = await intelligence.skillMatcher.match(
-          userRequest: userText,
-          domains: routing?.domains ?? const {},
-          proceduralMemories:
-              memories.ofType(AgentMemoryType.procedural),
-          routerSkillName: routing?.skillName,
-          routerConfidence: routing?.skillConfidence ?? 0,
-        );
+        // A workflow job names its workflow; it is not left to phrase
+        // matching, which a reworded instruction or a newer workflow with a
+        // similar trigger could send somewhere else.
+        final named = workflowName == null
+            ? null
+            : await intelligence.skills.getLatestByName(workflowName);
+        skillMatch = named != null
+            ? SkillMatch(
+                skill: named,
+                confidence: 1.0,
+                matchSource: 'scheduled_workflow',
+              )
+            : await intelligence.skillMatcher.match(
+                userRequest: userText,
+                domains: routing?.domains ?? const {},
+                proceduralMemories:
+                    memories.ofType(AgentMemoryType.procedural),
+                routerSkillName: routing?.skillName,
+                routerConfidence: routing?.skillConfidence ?? 0,
+              );
       } catch (_) {
         // Continue without memory/skill context.
       }
@@ -830,6 +844,12 @@ class AgentOrchestrator {
     // one - the diagnostic means the latter.
     final routingProducedNoDomains = activeDomains == null;
 
+    // A named workflow's tools must be reachable whatever the router chose.
+    final namedWorkflow = workflowName == null ? null : skillMatch?.skill;
+    if (namedWorkflow != null && activeDomains != null) {
+      activeDomains = {...activeDomains, ...namedWorkflow.requiredDomains};
+    }
+
     // The features Exa built for this user (a notes app, an expense log).
     // A request that names one gets the tools that write to it, whatever
     // the router chose: "save this as a note" read to the router as
@@ -847,6 +867,17 @@ class AgentOrchestrator {
     final mentionedFeatures = featureCatalog.mentionedIn(userText);
     if (mentionedFeatures.isNotEmpty && activeDomains != null) {
       activeDomains = {...activeDomains, ToolDomains.dynamicUi};
+    }
+
+    // The business systems the user connected (an ERP, a CRM). Same
+    // reasoning as the features above: a request about invoices, when an
+    // ERP is connected, needs the API tools even if the router read it as
+    // email.
+    final connectedSystems =
+        await ConnectedSystemsCatalog.load(registry.apiConnections);
+    final mentionsConnectedSystem = connectedSystems.isMentionedIn(userText);
+    if (mentionsConnectedSystem && activeDomains != null) {
+      activeDomains = {...activeDomains, ToolDomains.integrations};
     }
 
     // The turn's rules, compiled once into per-phase blocks: the action
@@ -886,7 +917,10 @@ class AgentOrchestrator {
     // system prompt and the tool definitions behind it stay the same bytes
     // and a caching server can reuse them (see [buildSystemPrompt]).
     final turnContext = buildTurnContext(
-      featuresContext: featureCatalog.describe(mentioned: mentionedFeatures),
+      featuresContext: [
+        featureCatalog.describe(mentioned: mentionedFeatures),
+        connectedSystems.describe(),
+      ].where((block) => block.isNotEmpty).join('\n\n'),
       intelligenceContext: _buildIntelligenceContext(
         contract: contract,
         frame: frame,
@@ -966,6 +1000,12 @@ class AgentOrchestrator {
       exactTools = {
         ...exactTools,
         ...registry.knownToolNames(UserFeatureCatalog.recordTools),
+      };
+    }
+    if (exactTools.isNotEmpty && mentionsConnectedSystem) {
+      exactTools = {
+        ...exactTools,
+        ...registry.knownToolNames(ConnectedSystemsCatalog.apiTools),
       };
     }
 
@@ -1597,7 +1637,13 @@ class AgentOrchestrator {
       // true to say beyond that. Its draft is not synthesized, repaired or
       // quoted: every route from that text to the user is a route for "I
       // created three tasks" to arrive with no task behind it.
-      final ranNothing = owesToolWork && userActionToolCalls == 0;
+      //
+      // A deterministic workflow is not a model that failed to start: when
+      // every step's condition was false ("no overdue invoices this week")
+      // it ran and correctly did nothing.
+      final ranNothing = owesToolWork &&
+          userActionToolCalls == 0 &&
+          skillExecution == null;
       if (ranNothing) {
         needsSynthesis = false;
         unawaited(registry.diagnostics.warn(
@@ -2259,6 +2305,7 @@ class AgentOrchestrator {
       ToolDomains.email,
       ToolDomains.browser,
       ToolDomains.files,
+      ToolDomains.integrations,
     };
     return activeDomains.any(externalDomains.contains);
   }
@@ -2881,7 +2928,8 @@ class AgentOrchestrator {
     // The registry's gate still runs on the call itself.
     if (tool != null &&
         tool.requiresConfirmation &&
-        !capabilities.autoApproveConfirmations) {
+        !capabilities.autoApproveConfirmations &&
+        !capabilities.preApprovedByGrant(toolName, input)) {
       final alreadyApproved = tool.confirmOncePerTurn &&
           confirmedThisTurn.contains(toolName);
       if (!alreadyApproved) {

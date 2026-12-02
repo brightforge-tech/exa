@@ -7,7 +7,7 @@ import 'write_coordinator.dart';
 /// app; every agent action that changes state goes through a table here.
 class AppDatabase {
   static const _dbName = 'exa.db';
-  static const _dbVersion = 26;
+  static const _dbVersion = 27;
 
   /// How long a write waits for another isolate's lock before giving up.
   /// The app, the overlay, the WorkManager isolate and the alarm isolates
@@ -167,6 +167,9 @@ class AppDatabase {
         if (oldVersion < 26) {
           await _applyV26(db);
         }
+        if (oldVersion < 27) {
+          await _applyV27(db);
+        }
       },
     );
     // Four isolates open this file and any of them can be killed mid-write.
@@ -219,6 +222,10 @@ class AppDatabase {
       // v23: agent-defined collections and their records.
       'user_records',
       'user_collections',
+      // v27: connected business systems. Operations before connections
+      // (foreign key). Their secrets are in secure storage, not here.
+      'api_operations',
+      'api_connections',
       // Intelligence layer (entity graph, memory, skills, contracts,
       // idempotency, replay). Order respects foreign keys.
       'memory_entities',
@@ -491,6 +498,7 @@ class AppDatabase {
     await _applyV23(db);
     await _applyV25(db);
     await _applyV26(db);
+    await _applyV27(db);
 
     await db.execute(
         'CREATE INDEX idx_tasks_status ON tasks(status)');
@@ -1555,6 +1563,58 @@ class AppDatabase {
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_inbound_media_transcript '
       'ON inbound_media(kind, transcript_status)',
+    );
+  }
+
+  /// Schema v27: connected business systems (an ERP, a CRM) and the
+  /// operations Exa may call on them.
+  ///
+  /// Two tables rather than one JSON blob per connection: an imported spec
+  /// can carry hundreds of operations, the agent looks them up one at a time
+  /// by name, and the user switches them on and off individually. Secrets
+  /// are deliberately absent - they live in secure storage keyed by the
+  /// connection id.
+  static Future<void> _applyV27(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS api_connections (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE,
+          title TEXT NOT NULL,
+          base_url TEXT NOT NULL,
+          description TEXT,
+          auth_type TEXT NOT NULL DEFAULT 'none',
+          auth_key_name TEXT,
+          username TEXT,
+          default_headers_json TEXT,
+          trusted INTEGER NOT NULL DEFAULT 0,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS api_operations (
+          id TEXT PRIMARY KEY,
+          connection_id TEXT NOT NULL
+              REFERENCES api_connections(id) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          method TEXT NOT NULL,
+          path TEXT NOT NULL,
+          effect TEXT NOT NULL,
+          summary TEXT,
+          params_json TEXT,
+          body_schema_json TEXT,
+          tag TEXT,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+      )
+    ''');
+    // The agent names an operation by (connection, name); two with the same
+    // name would make that ambiguous, so the database refuses it.
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS api_operations_name '
+      'ON api_operations(connection_id, name)',
     );
   }
 

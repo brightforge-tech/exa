@@ -128,6 +128,13 @@ class SettingsScreen extends ConsumerWidget {
             onTap: () => context.go('/settings/jobs'),
           ),
           ListTile(
+            leading: const Icon(Icons.account_tree_outlined),
+            title: const Text('Workflows'),
+            subtitle:
+                const Text('Multi-step procedures Exa runs by name'),
+            onTap: () => context.go('/settings/workflows'),
+          ),
+          ListTile(
             leading: const Icon(Icons.history),
             title: const Text('Job history'),
             subtitle:
@@ -235,6 +242,13 @@ class SettingsScreen extends ConsumerWidget {
             leading: const Icon(Icons.link),
             title: const Text('Connected accounts'),
             onTap: () => context.go('/settings/accounts'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.hub_outlined),
+            title: const Text('Business systems'),
+            subtitle: const Text(
+                'Your ERP, CRM or accounting system, through its API'),
+            onTap: () => context.go('/settings/business-systems'),
           ),
           ListTile(
             leading: const Icon(Icons.mail_outline),

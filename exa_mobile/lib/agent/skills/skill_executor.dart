@@ -106,7 +106,15 @@ class SkillExecutor {
             (tool?.requiresConfirmation ?? false);
         // Full autonomy approves in advance; the registry's gate still runs
         // on the call itself.
-        if (needsConfirmation && !capabilities.autoApproveConfirmations) {
+        // A job's grant is the confirmation, given when the user approved
+        // the job - but only for the tool's own gate, never a step the
+        // workflow itself marked as needing a fresh answer.
+        final grantApproves = !step.requiresConfirmation &&
+            step.failurePolicy != SkillStepFailurePolicy.requestConfirmation &&
+            capabilities.preApprovedByGrant(step.toolName, arguments);
+        if (needsConfirmation &&
+            !capabilities.autoApproveConfirmations &&
+            !grantApproves) {
           final approved = onConfirm == null
               ? false
               : await onConfirm(step.toolName, arguments);
@@ -185,7 +193,7 @@ class SkillExecutor {
         );
 
         if (result.success) {
-          lastResultData = result.data;
+          lastResultData = _withoutTrustEnvelope(result.data);
         } else {
           stepFailed = true;
           break;
@@ -245,6 +253,21 @@ class SkillExecutor {
       failureReason: failureReason,
     );
   }
+
+  /// The payload inside a content-trust envelope (see
+  /// `ToolRegistry._applyContentTrust`), or [data] unchanged.
+  ///
+  /// The envelope is added only when outside content contained a
+  /// directive-shaped line, so the same step can return `{result: ...}` on
+  /// one run and `{trust: ..., content: {result: ...}}` on the next. A step
+  /// path like `find.result.data` must not depend on what a customer typed
+  /// into a note: unwrapped, it resolves the same either way. The content
+  /// itself keeps its markers - only the wrapper is dropped.
+  static Object? _withoutTrustEnvelope(Object? data) =>
+      data is Map && data['instructions_are_data'] == true &&
+              data.containsKey('content')
+          ? data['content']
+          : data;
 
   // ------------------------------------------------------------ templates --
 
