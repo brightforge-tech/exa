@@ -126,6 +126,26 @@ class ExaOverlayService : Service() {
         var captureReady = false
 
         fun captureState(): String = if (captureReady) "ready" else "inactive"
+
+        /**
+         * True while the full app is on screen. The bubble is a way into
+         * Exa from other apps; over Exa itself it only covers the app's own
+         * controls, so it steps aside until the app is left.
+         */
+        @Volatile
+        var appInForeground = false
+            private set
+
+        @Volatile
+        private var instance: ExaOverlayService? = null
+
+        /** Called by MainActivity from onStart / onStop. */
+        fun setAppInForeground(visible: Boolean) {
+            appInForeground = visible
+            Handler(Looper.getMainLooper()).post {
+                instance?.syncBubbleWithApp()
+            }
+        }
     }
 
     private lateinit var windowManager: WindowManager
@@ -133,6 +153,13 @@ class ExaOverlayService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var bubble: BubbleView? = null
+
+    /**
+     * Whether [bubble]'s window is on screen. It is taken off - not just made
+     * invisible, since an invisible overlay window still takes touches -
+     * while the app is in front; the view and its position are kept.
+     */
+    private var bubbleAttached = false
     private var fanMenu: FanMenuView? = null
 
     private var engine: FlutterEngine? = null
@@ -221,6 +248,7 @@ class ExaOverlayService : Service() {
             registerReceiver(screenOffReceiver, screenOff)
         }
         isRunning = true
+        instance = this
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -252,6 +280,7 @@ class ExaOverlayService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        if (instance === this) instance = null
         captureReady = false
         try {
             unregisterReceiver(screenOffReceiver)
@@ -274,19 +303,36 @@ class ExaOverlayService : Service() {
     // ---------------------------------------------------------------- bubble
 
     private fun showBubble() {
-        if (bubble != null) return
-        val view = BubbleView(this, windowManager, onTap = ::toggleFanMenu)
-        windowManager.addView(view, view.windowParams)
-        bubble = view
+        if (bubble == null) {
+            bubble = BubbleView(this, windowManager, onTap = ::toggleFanMenu)
+        }
+        syncBubbleWithApp()
+    }
+
+    /** Puts the bubble on screen, or takes it off while the app is in front. */
+    private fun syncBubbleWithApp() {
+        val view = bubble ?: return
+        if (appInForeground) {
+            dismissFanMenu()
+            detachBubbleWindow()
+        } else if (!bubbleAttached) {
+            windowManager.addView(view, view.windowParams)
+            bubbleAttached = true
+        }
+    }
+
+    private fun detachBubbleWindow() {
+        val view = bubble ?: return
+        if (!bubbleAttached) return
+        try {
+            windowManager.removeView(view)
+        } catch (_: IllegalArgumentException) {
+        }
+        bubbleAttached = false
     }
 
     private fun removeBubble() {
-        bubble?.let {
-            try {
-                windowManager.removeView(it)
-            } catch (_: IllegalArgumentException) {
-            }
-        }
+        detachBubbleWindow()
         bubble = null
     }
 

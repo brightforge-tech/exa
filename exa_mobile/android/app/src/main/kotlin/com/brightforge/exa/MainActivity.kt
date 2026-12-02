@@ -196,6 +196,19 @@ class MainActivity : FlutterActivity() {
         messaging.offerIntent(intent)
     }
 
+    // onStart/onStop, not resume/pause: the app is still on screen while the
+    // notification shade or a dialog is over it, and the bubble should stay
+    // away until the app is really left (home, recents, another app, lock).
+    override fun onStart() {
+        super.onStart()
+        ExaOverlayService.setAppInForeground(true)
+    }
+
+    override fun onStop() {
+        ExaOverlayService.setAppInForeground(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         pendingOverlayPermissionResult?.let {
