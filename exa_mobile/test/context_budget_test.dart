@@ -116,6 +116,69 @@ void main() {
       expect(marker['next_step'], contains('again'));
     });
 
+    // An API call result: the records sit under result.data, with nothing
+    // list-shaped at the top level.
+    Map<String, Object?> apiPayload(int count) => {
+          'connection': 'erp',
+          'operation': 'list_invoices',
+          'status': 200,
+          'result': {
+            'data': [
+              for (var i = 0; i < count; i++)
+                {
+                  'invoice_number': 'INV-$i',
+                  'amount_due': 1000,
+                  'organization': 'Customer organization number $i Ltd.',
+                  'description': 'Hosting and maintenance for the month, '
+                      'billed in advance under the standing agreement.',
+                },
+            ],
+            'meta': {'page': 1, 'per_page': count},
+          },
+        };
+
+    test('a nested list is shortened to whole records, envelope kept', () {
+      final fitted =
+          ToolResultBudget.fit(apiPayload(60), 800) as Map<String, Object?>;
+      expect(ToolResultBudget.wasTruncated(fitted), isTrue);
+      final decoded = jsonDecode(jsonEncode(fitted)) as Map<String, Object?>;
+      expect(decoded['operation'], 'list_invoices');
+      final result = decoded['result'] as Map<String, Object?>;
+      final data = result['data'] as List;
+      expect(data.length, inInclusiveRange(1, 59));
+      expect((data.first as Map)['invoice_number'], 'INV-0');
+      expect(result['meta'], {'page': 1, 'per_page': 60});
+      final marker =
+          fitted[ToolResultBudget.truncatedKey] as Map<String, Object?>;
+      expect(marker['total'], 60);
+      expect(marker['showing'], data.length);
+      expect(TokenEstimator.estimate(jsonEncode(fitted)),
+          lessThanOrEqualTo(800));
+    });
+
+    test('a bigger window shows more of the same nested list', () {
+      int shown(int tokens) {
+        final fitted = ToolResultBudget.fit(apiPayload(60), tokens) as Map;
+        return ((fitted['result'] as Map)['data'] as List).length;
+      }
+
+      final at32k = ContextBudget.forWindow(32768).toolResultTokens;
+      final at64k = ContextBudget.forWindow(65536).toolResultTokens;
+      // Sized so 32k cannot hold all 60 and 64k holds strictly more.
+      expect(shown(at32k ~/ 4), lessThan(shown(at64k ~/ 4)));
+    });
+
+    test('a top-level list still wins over a nested one', () {
+      final fitted = ToolResultBudget.fit({
+        'emails': emailPayload(40)['emails'],
+        'meta': {
+          'tags': ['a', 'b', 'c'],
+        },
+      }, 500) as Map<String, Object?>;
+      expect((fitted['emails'] as List).length, lessThan(40));
+      expect((fitted['meta'] as Map)['tags'], ['a', 'b', 'c']);
+    });
+
     test('a single huge string is clipped and flagged', () {
       final fitted = ToolResultBudget.fit(
           {'body': 'x' * 100000, 'id': 'e1'}, 200) as Map<String, Object?>;

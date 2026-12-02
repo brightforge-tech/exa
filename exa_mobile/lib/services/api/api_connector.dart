@@ -66,9 +66,13 @@ class ApiConnector {
   /// The most response bytes read from one call.
   static const maxResponseBytes = 2000000;
 
-  /// The most response text handed to the model. A list of 500 invoices
-  /// does not fit a turn; the agent is told to page or filter instead.
-  static const maxResultChars = 12000;
+  /// The most response text one call keeps - a safety ceiling, not the
+  /// budget. What the model is shown is sized to its context window later
+  /// (`ToolResultBudget.fit`, 15% of the window per result), so a 64k
+  /// model sees twice what a 32k one does. This only stops a 2MB response
+  /// from being carried, stored and re-measured whole; it is set at what
+  /// the largest window's share could use.
+  static const maxResultChars = 100000;
 
   /// Headers the agent may never set through a parameter: they carry
   /// identity, and identity is the connection's business.

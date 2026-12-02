@@ -330,9 +330,9 @@ void main() {
   test('a long list answer is trimmed to whole items and says so', () async {
     final client = MockClient((request) async => http.Response(
           jsonEncode({
-            'total': 900,
+            'total': 3000,
             'data': [
-              for (var i = 0; i < 900; i++)
+              for (var i = 0; i < 3000; i++)
                 {'id': 'INV-$i', 'customer': 'Customer number $i'},
             ],
           }),
@@ -345,8 +345,8 @@ void main() {
     );
     expect(result.truncated, isTrue);
     final body = result.body as Map;
-    expect(body['total'], 900);
-    expect((body['data'] as List).length, inInclusiveRange(10, 899));
+    expect(body['total'], 3000);
+    expect((body['data'] as List).length, inInclusiveRange(10, 2999));
     expect((body['data'] as List).first, {'id': 'INV-0', 'customer': 'Customer number 0'});
     expect(jsonEncode(body).length,
         lessThanOrEqualTo(ApiConnector.maxResultChars + 200));

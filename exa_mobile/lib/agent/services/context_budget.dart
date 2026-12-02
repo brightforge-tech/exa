@@ -294,9 +294,10 @@ class ToolResultBudget {
 
     if (data is Map) {
       final map = data.cast<String, Object?>();
-      final listKey = _largestListKey(map);
-      if (listKey != null) {
-        final full = (map[listKey] as List).length;
+      final path = _largestListPath(map);
+      if (path != null) {
+        final list = _listAt(map, path);
+        final full = list.length;
         var kept = full;
         var reduced = map;
         // Halve until it fits, then stop - a couple of passes at most, and
@@ -304,8 +305,7 @@ class ToolResultBudget {
         while (kept > 1) {
           kept = kept ~/ 2;
           reduced = {
-            ...map,
-            listKey: (map[listKey] as List).take(kept).toList(),
+            ..._withList(map, path, list.take(kept).toList()),
             truncatedKey: {
               'reason': 'too large for the model context',
               'showing': kept,
@@ -364,6 +364,53 @@ class ToolResultBudget {
     } catch (_) {
       return TokenEstimator.estimate('$data');
     }
+  }
+
+  /// How deep [_largestListPath] looks for a list when the top level has
+  /// none: deep enough for an API envelope (`result.data`, `data.items`),
+  /// shallow enough that it never trims some list buried in one record.
+  static const _maxListDepth = 3;
+
+  /// The key path of the list to shorten: the largest at the top level,
+  /// as always; otherwise the largest list inside a nested map. An API
+  /// result keeps its records under `result.data`, and with no top-level
+  /// list it used to fall through to clipping the encoded JSON mid-record.
+  static List<String>? _largestListPath(Map<String, Object?> map,
+      [int depth = 0]) {
+    final top = _largestListKey(map);
+    if (top != null) return [top];
+    if (depth + 1 >= _maxListDepth) return null;
+    List<String>? best;
+    var bestLength = 0;
+    for (final entry in map.entries) {
+      final value = entry.value;
+      if (value is! Map) continue;
+      final inner = value.cast<String, Object?>();
+      final path = _largestListPath(inner, depth + 1);
+      if (path == null) continue;
+      final length = _listAt(inner, path).length;
+      if (length > bestLength) {
+        bestLength = length;
+        best = [entry.key, ...path];
+      }
+    }
+    return best;
+  }
+
+  static List<Object?> _listAt(Map<String, Object?> map, List<String> path) {
+    Object? current = map;
+    for (final key in path) {
+      current = (current as Map)[key];
+    }
+    return current as List<Object?>;
+  }
+
+  /// [map] with the list at [path] replaced, every map on the way copied.
+  static Map<String, Object?> _withList(
+      Map<String, Object?> map, List<String> path, List<Object?> list) {
+    if (path.length == 1) return {...map, path.first: list};
+    final inner = (map[path.first] as Map).cast<String, Object?>();
+    return {...map, path.first: _withList(inner, path.sublist(1), list)};
   }
 
   static String? _largestListKey(Map<String, Object?> map) {
