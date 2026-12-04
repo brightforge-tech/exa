@@ -929,8 +929,9 @@ void main() {
     await db.open(overridePath: path);
 
     final version = await db.db.rawQuery('PRAGMA user_version');
-    // v27 (connected systems) runs on top; it touches no media column.
-    expect(version.first.values.first, 27);
+    // v27 (connected systems) and v28 (the proactive layer) run on top;
+    // neither touches a media column.
+    expect(version.first.values.first, 28);
 
     // Every pre-existing row survives, and the new columns carry the
     // never-offered defaults on them - which is the literal truth for media

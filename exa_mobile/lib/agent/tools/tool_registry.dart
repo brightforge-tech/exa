@@ -10,6 +10,7 @@ import '../../data/models/inbound_media.dart';
 import '../../data/models/scheduled_job.dart';
 import '../../data/models/task_item.dart';
 import '../../data/repositories/api_connection_repository.dart';
+import '../../data/repositories/api_watch_repository.dart';
 import '../../data/repositories/attachment_repository.dart';
 import '../../data/repositories/day_plan_repository.dart';
 import '../../data/repositories/behavior_repository.dart';
@@ -186,8 +187,10 @@ class ToolRegistry {
   late final ApiConnectionRepository apiConnections;
   late final ApiConnector apiConnector;
 
-  late final ApiTools _apiTools =
-      ApiTools(connections: apiConnections, connector: apiConnector);
+  late final ApiTools _apiTools = ApiTools(
+      connections: apiConnections,
+      connector: apiConnector,
+      watches: ApiWatchRepository(database));
 
   /// Saved workflows (user-owned workflow skills).
   late final WorkflowSkillRepository workflowSkills =
@@ -4186,6 +4189,10 @@ class ToolRegistry {
                 'next occurrence is created automatically (requires '
                 'due_at)',
           },
+          'estimate_minutes': {
+            'type': 'integer',
+            'description': 'How long it should take, if known',
+          },
           'not_a_duplicate': {
             'type': 'boolean',
             'description':
@@ -4245,6 +4252,7 @@ class ToolRegistry {
           dueAt: dueAt,
           recurrenceRule: recurrence,
           createdBy: 'agent',
+          estimateMinutes: _estimate(input['estimate_minutes']),
         );
         // Mirror to the phone calendar when the user has that on.
         await calendarSync?.syncTaskIfEnabled(task);
@@ -4280,6 +4288,7 @@ class ToolRegistry {
           },
           'category': {'type': 'string'},
           'due_at': {'type': 'string'},
+          'estimate_minutes': {'type': 'integer'},
         },
         'required': ['id'],
       },
@@ -4292,6 +4301,7 @@ class ToolRegistry {
           priority: input['priority'] as String?,
           category: input['category'] as String?,
           dueAt: _parseDate(input['due_at']),
+          estimateMinutes: _estimate(input['estimate_minutes']),
         );
         if (updated == null) {
           return const ToolResult.fail('Task not found');
@@ -5609,6 +5619,15 @@ class ToolRegistry {
 
   static DateTime? _parseDate(Object? value) =>
       value is String && value.isNotEmpty ? DateTime.tryParse(value) : null;
+
+  /// A task estimate in minutes, kept to something a day can hold. Zero,
+  /// negative or absurd values are dropped rather than stored: a plan built
+  /// on "this takes 0 minutes" fills the day with nothing.
+  static int? _estimate(Object? value) {
+    if (value is! num) return null;
+    final minutes = value.round();
+    return minutes >= 5 && minutes <= 8 * 60 ? minutes : null;
+  }
 
   static final _hmPattern = RegExp(r'^\d{1,2}:\d{2}$');
 

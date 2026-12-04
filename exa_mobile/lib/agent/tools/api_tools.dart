@@ -1,5 +1,7 @@
 import '../../data/models/api_connection.dart';
+import '../../data/models/api_watch.dart';
 import '../../data/repositories/api_connection_repository.dart';
+import '../../data/repositories/api_watch_repository.dart';
 import '../../data/secure_storage.dart';
 import '../../services/api/api_connector.dart';
 import 'agent_tool.dart';
@@ -19,10 +21,17 @@ import 'agent_tool.dart';
 /// operation of any other effect, so the classification the gate sees is
 /// always true of the call.
 class ApiTools {
-  ApiTools({required this.connections, required this.connector});
+  ApiTools({
+    required this.connections,
+    required this.connector,
+    required this.watches,
+  });
 
   final ApiConnectionRepository connections;
   final ApiConnector connector;
+
+  /// Read operations Exa checks on its own while idle (see `BrainPass`).
+  final ApiWatchRepository watches;
 
   /// The most operations one listing returns. A big ERP spec has hundreds;
   /// past this the agent filters with `search`.
@@ -140,7 +149,175 @@ class ApiTools {
           },
           execute: (input) => _call(ApiEffect.delete, input),
         ),
+        AgentTool(
+          name: 'create_api_watch',
+          description:
+              'Starts watching a read operation of a connected system: Exa '
+              'checks it while idle and tells the user what changed (new '
+              'records, status changes, totals moving away from usual). Use '
+              'when the user wants to keep an eye on something, e.g. "watch '
+              'overdue invoices in the ERP". Only read operations; the user '
+              'approves it.',
+          permission: 'integrations.write',
+          requiresConfirmation: true,
+          inputSchema: const {
+            'type': 'object',
+            'properties': {
+              'connection': {'type': 'string'},
+              'operation': {
+                'type': 'string',
+                'description': 'A read operation from list_api_operations.',
+              },
+              'title': {
+                'type': 'string',
+                'description': 'What the user calls it: "Overdue invoices".',
+              },
+              'params': {
+                'type': 'object',
+                'description': 'Filters to call it with, e.g. '
+                    '{"status": "open"}.',
+              },
+              'id_field': {
+                'type': 'string',
+                'description': 'The field identifying a record, if not id.',
+              },
+              'fields': {
+                'type': 'array',
+                'items': {'type': 'string'},
+                'description': 'Fields whose changes matter, e.g. '
+                    '["status", "amount"]. Omit for all.',
+              },
+              'interval_minutes': {
+                'type': 'integer',
+                'description': 'How often to check (at least 15). Default 60.',
+              },
+            },
+            'required': ['connection', 'operation'],
+          },
+          execute: _createWatch,
+        ),
+        AgentTool(
+          name: 'list_api_watches',
+          description:
+              'Lists what Exa is watching in connected systems, with when '
+              'each was last checked and any error.',
+          permission: 'integrations.read',
+          inputSchema: const {
+            'type': 'object',
+            'properties': {'connection': {'type': 'string'}},
+            'required': <String>[],
+          },
+          execute: _listWatches,
+        ),
+        AgentTool(
+          name: 'delete_api_watch',
+          description: 'Stops a watch (by id from list_api_watches). Nothing '
+              'in the connected system changes.',
+          permission: 'integrations.write',
+          requiresConfirmation: true,
+          inputSchema: const {
+            'type': 'object',
+            'properties': {'id': {'type': 'string'}},
+            'required': ['id'],
+          },
+          execute: (input) async {
+            final watch = await watches.getById(_text(input['id']));
+            if (watch == null) {
+              return const ToolResult.fail(
+                  'No such watch. Call list_api_watches for the ids.');
+            }
+            await watches.delete(watch.id);
+            return ToolResult.ok({'deleted': true, 'title': watch.title});
+          },
+        ),
       ];
+
+  // ------------------------------------------------------------ watches --
+
+  Future<ToolResult> _createWatch(Map<String, Object?> input) async {
+    final connectionName = _text(input['connection']);
+    final connection = await _findConnection(connectionName);
+    if (connection == null) return _noConnection(connectionName);
+    final operation = await connections.getOperation(
+        connection.id, _text(input['operation']));
+    if (operation == null || !operation.enabled) {
+      return _noOperation(connection, _text(input['operation']));
+    }
+    if (operation.effect != ApiEffect.read) {
+      return ToolResult.fail(
+          "'${operation.name}' is a ${operation.effect.wireName} operation. "
+          'Only read operations can be watched - a watch runs unattended.');
+    }
+    final rawParams = input['params'];
+    final params = rawParams is Map
+        ? rawParams.map((k, v) => MapEntry('$k', v as Object?))
+        : <String, Object?>{};
+    final missing = [
+      for (final p in operation.params)
+        if (p.required && !params.containsKey(p.name)) p.name,
+    ];
+    if (missing.isNotEmpty) {
+      return ToolResult.fail(
+          'Missing required parameters: ${missing.join(', ')}.');
+    }
+    final existing =
+        await watches.findSame(connection.id, operation.name, params);
+    if (existing != null) {
+      return ToolResult.ok({
+        'already_watching': true,
+        ...existing.toAgentJson(connectionName: connection.name),
+      });
+    }
+    final title = _text(input['title']);
+    final interval = input['interval_minutes'];
+    final watch = await watches.create(
+      connectionId: connection.id,
+      operationName: operation.name,
+      title: title.isEmpty
+          ? (operation.summary.isEmpty ? operation.name : operation.summary)
+          : title,
+      params: params,
+      idField: _text(input['id_field']).isEmpty
+          ? null
+          : _text(input['id_field']),
+      fields: [
+        if (input['fields'] is List)
+          for (final f in input['fields'] as List)
+            if ('$f'.trim().isNotEmpty) '$f'.trim(),
+      ],
+      intervalMinutes:
+          interval is int ? interval : ApiWatch.defaultIntervalMinutes,
+    );
+    return ToolResult.ok({
+      'created': true,
+      ...watch.toAgentJson(connectionName: connection.name),
+      'note': 'Exa checks it while idle; the first check records what is '
+          'there now, and later checks report what changed.',
+    });
+  }
+
+  Future<ToolResult> _listWatches(Map<String, Object?> input) async {
+    final name = _text(input['connection']);
+    final names = {
+      for (final c in await connections.listConnections()) c.id: c.name,
+    };
+    String? connectionId;
+    if (name.isNotEmpty) {
+      final connection = await _findConnection(name);
+      if (connection == null) return _noConnection(name);
+      connectionId = connection.id;
+    }
+    final list = await watches.list(connectionId: connectionId);
+    return ToolResult.ok({
+      'count': list.length,
+      'watches': [
+        for (final w in list)
+          w.toAgentJson(connectionName: names[w.connectionId]),
+      ],
+      if (list.isEmpty)
+        'note': 'Nothing is being watched. create_api_watch starts one.',
+    });
+  }
 
   // --------------------------------------------------------------- list --
 

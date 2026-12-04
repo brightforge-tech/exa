@@ -477,6 +477,12 @@ class CapabilityGate {
     'query_api': ToolCapability.read,
     'send_api_request': ToolCapability.outbound,
     'delete_api_record': ToolCapability.destructive,
+    // A watch changes what Exa does later on its own (it checks a system
+    // while idle), the same way a scheduled job does - so starting and
+    // stopping one asks first and is never done by a background run.
+    'create_api_watch': ToolCapability.selfModifying,
+    'delete_api_watch': ToolCapability.selfModifying,
+    'list_api_watches': ToolCapability.read,
     // Saved workflows change what Exa will do when a phrase is said later,
     // the same way a behaviour rule does.
     'list_workflows': ToolCapability.read,

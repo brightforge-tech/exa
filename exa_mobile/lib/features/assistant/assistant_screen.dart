@@ -631,6 +631,7 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
             onDigestEmails: () => _send(
                 'Digest my new emails: pull out any tasks, meetings, and '
                 'deadlines, give me a short rundown, and mark them digested.'),
+            onAnswer: _send,
           ),
           Expanded(
             child: chatState.messages.isEmpty

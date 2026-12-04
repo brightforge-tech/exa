@@ -1607,6 +1607,7 @@ class _RecordingNotifications extends NotificationService {
     String? route,
     bool respectQuietHours = true,
     String channel = NotificationPolicy.channelContent,
+    String channelId = NotificationService.jobResultsChannelId,
   }) async {
     posted.add((title: title, channel: channel));
   }

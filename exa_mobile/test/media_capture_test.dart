@@ -1215,11 +1215,11 @@ void main() {
         );
         expect(tables, isNotEmpty);
         final version = await upgraded.db.rawQuery('PRAGMA user_version');
-        // v26 (transcript state) and v27 (connected systems) upgraded on
-        // top of the v25 media table; the media table itself is what this
-        // test is about, and it must exist with all its rows after the
-        // whole chain has run.
-        expect(version.first.values.first, 27);
+        // v26 (transcript state), v27 (connected systems) and v28 (the
+        // proactive layer) upgraded on top of the v25 media table; the media
+        // table itself is what this test is about, and it must exist with
+        // all its rows after the whole chain has run.
+        expect(version.first.values.first, 28);
         // The migration may only ADD. An upgrade that loses chat history to
         // buy a media table is not an upgrade.
         final kept = await upgraded.db.query(

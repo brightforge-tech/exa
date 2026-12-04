@@ -33,7 +33,7 @@ class _PendingApprovalsTile extends ConsumerWidget {
     final count = ref.watch(pendingApprovalCountProvider).value ?? 0;
     return ListTile(
       leading: const Icon(Icons.verified_user_outlined),
-      title: const Text('Pending approvals'),
+      title: const Text('Approvals'),
       subtitle: const Text('Actions Exa is waiting for you to approve'),
       trailing: count == 0
           ? null
@@ -194,6 +194,13 @@ class SettingsScreen extends ConsumerWidget {
             onTap: () => context.go('/settings/memory'),
           ),
           _PendingApprovalsTile(),
+          ListTile(
+            leading: const Icon(Icons.auto_awesome_outlined),
+            title: const Text('Proactive Exa'),
+            subtitle: const Text(
+                'Thinking while idle, daily and weekly plans, what it raises'),
+            onTap: () => context.go('/settings/proactive'),
+          ),
           const Divider(),
           const Padding(
             padding: EdgeInsets.fromLTRB(16, 8, 16, 4),

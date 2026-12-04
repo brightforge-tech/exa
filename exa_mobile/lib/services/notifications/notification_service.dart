@@ -118,6 +118,11 @@ class NotificationService {
 
   static const _retiredChannelIds = ['exa_jobs'];
 
+  /// Channel for "Exa has actions for review". Its own, so the user can
+  /// silence job summaries without missing what is waiting for a yes, and
+  /// the other way round.
+  static const approvalsChannelId = 'exa_approvals';
+
   static AndroidNotificationDetails reminderChannel() =>
       const AndroidNotificationDetails(
         'exa_reminders',
@@ -264,6 +269,7 @@ class NotificationService {
     String? route,
     bool respectQuietHours = true,
     String channel = NotificationPolicy.channelContent,
+    String channelId = jobResultsChannelId,
   }) async {
     if (!_initialized) return;
     if (respectQuietHours &&
@@ -276,9 +282,13 @@ class NotificationService {
       body,
       NotificationDetails(
         android: AndroidNotificationDetails(
-          jobResultsChannelId,
-          'Daily summaries',
-          channelDescription: 'Job results and daily summaries from Exa',
+          channelId,
+          channelId == approvalsChannelId
+              ? 'Actions for review'
+              : 'Daily summaries',
+          channelDescription: channelId == approvalsChannelId
+              ? 'Things Exa wants to do and is waiting for your approval'
+              : 'Job results and daily summaries from Exa',
           importance: Importance.defaultImportance,
           priority: Priority.defaultPriority,
           // Long summaries stay readable when the notification is expanded.

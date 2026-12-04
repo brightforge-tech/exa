@@ -3,12 +3,14 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import '../../data/repositories/agent_activity_repository.dart';
 import '../../data/models/agent_behavior.dart';
 import '../../data/models/chat_message.dart';
 import '../../data/repositories/behavior_repository.dart';
 import '../../data/repositories/chat_repository.dart';
 import '../../data/repositories/settings_repository.dart';
 import '../../services/ai_client/ai_client.dart';
+import '../../services/ai_client/openai_compatible_client.dart';
 import '../../services/ai_client/claude_client.dart';
 import '../../services/ai_client/deepseek_client.dart';
 import '../../services/ai_client/local_endpoint_client.dart';
@@ -312,7 +314,112 @@ class AgentOrchestrator {
   /// know about the present it gets from its tools, which return stored
   /// values rather than recollections. Standing knowledge (semantic,
   /// procedural and commitment memories) still applies.
+  ///
+  /// Every turn holds an [AgentActivityRepository] claim while it runs, so
+  /// the thinking pass in another isolate knows not to compete with it for
+  /// the model (see `BrainIdleCheck`).
   Future<AgentTurnResult> run(
+    String userText, {
+    List<Attachment> attachments = const [],
+    ConfirmToolCall? onConfirm,
+    void Function(String delta)? onDelta,
+    bool persistUserMessage = true,
+    bool suppressQuietChatMessage = false,
+    Map<String, Object?>? assistantMeta,
+    Map<String, Object?>? userMeta,
+    bool requireVision = false,
+    bool? unattended,
+    String behaviorSurface = BehaviorSurface.chat,
+    JobPermissions jobPermissions = JobPermissions.none,
+    String? jobId,
+    String? jobRunId,
+    WriteScope? writeScope,
+    List<AgentBehavior>? behaviorSnapshot,
+    bool skipBehaviors = false,
+    CapabilityPolicy? policy,
+    bool? isolated,
+    String? workflowName,
+  }) async {
+    final isUnattended = unattended ?? onConfirm == null;
+    final claim = await _activity.begin(
+      isUnattended ? ActivitySurface.scheduled : ActivitySurface.interactive,
+      detail: jobId,
+    );
+    try {
+      return await _runTurn(
+        userText,
+        attachments: attachments,
+        onConfirm: onConfirm,
+        onDelta: onDelta,
+        persistUserMessage: persistUserMessage,
+        suppressQuietChatMessage: suppressQuietChatMessage,
+        assistantMeta: assistantMeta,
+        userMeta: userMeta,
+        requireVision: requireVision,
+        unattended: unattended,
+        behaviorSurface: behaviorSurface,
+        jobPermissions: jobPermissions,
+        jobId: jobId,
+        jobRunId: jobRunId,
+        writeScope: writeScope,
+        behaviorSnapshot: behaviorSnapshot,
+        skipBehaviors: skipBehaviors,
+        policy: policy,
+        isolated: isolated,
+        workflowName: workflowName,
+      );
+    } finally {
+      await claim.end();
+    }
+  }
+
+  /// Claims made by this orchestrator's turns. Built over the registry's
+  /// database so every construction site gets it without new wiring.
+  late final AgentActivityRepository _activity =
+      AgentActivityRepository(registry.database);
+
+  /// One plain model call for the thinking pass: no tools, no chat history,
+  /// nothing posted anywhere. Returns the response, or null when no provider
+  /// is usable (no key, on-device in a background isolate) - the caller then
+  /// works from what code alone can say.
+  ///
+  /// [maxTokens] is for the answer; a model that deliberates first gets its
+  /// reasoning headroom on top, or it stops mid-JSON (see "Output ceilings
+  /// and models that think first" in ARCHITECTURE.md).
+  ///
+  /// It deliberately takes no activity claim: the thinking pass is what asks
+  /// "is Exa busy?", and must not answer itself.
+  Future<AiResponse?> think({
+    required String system,
+    required String prompt,
+    int maxTokens = 4096,
+  }) async {
+    final provider = await settings.getAiProvider();
+    final AiClient activeClient;
+    final String model;
+    final String? key;
+    try {
+      (activeClient, model, key) = await _selectClient(provider);
+    } on AiException {
+      return null;
+    }
+    if (provider == SettingsRepository.providerRemote &&
+        (key == null || key.isEmpty)) {
+      return null;
+    }
+    final response = await activeClient.createMessage(
+      apiKey: key,
+      model: model,
+      system: system,
+      messages: [
+        {'role': 'user', 'content': prompt},
+      ],
+      maxTokens: maxTokens + OpenAiCompatibleClient.headroomOf(activeClient),
+    );
+    return response;
+  }
+
+  Future<AgentTurnResult> _runTurn(
     String userText, {
     List<Attachment> attachments = const [],
     ConfirmToolCall? onConfirm,

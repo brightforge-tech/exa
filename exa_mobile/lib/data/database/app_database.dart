@@ -7,7 +7,7 @@ import 'write_coordinator.dart';
 /// app; every agent action that changes state goes through a table here.
 class AppDatabase {
   static const _dbName = 'exa.db';
-  static const _dbVersion = 27;
+  static const _dbVersion = 28;
 
   /// How long a write waits for another isolate's lock before giving up.
   /// The app, the overlay, the WorkManager isolate and the alarm isolates
@@ -170,6 +170,9 @@ class AppDatabase {
         if (oldVersion < 27) {
           await _applyV27(db);
         }
+        if (oldVersion < 28) {
+          await _applyV28(db);
+        }
       },
     );
     // Four isolates open this file and any of them can be killed mid-write.
@@ -224,6 +227,14 @@ class AppDatabase {
       'user_collections',
       // v27: connected business systems. Operations before connections
       // (foreign key). Their secrets are in secure storage, not here.
+      // v28: the proactive layer. Snapshots before watches (foreign key),
+      // and watches before the connections above them are wiped.
+      'api_snapshots',
+      'api_watches',
+      'approvals',
+      'insights',
+      'brain_signals',
+      'agent_activity',
       'api_operations',
       'api_connections',
       // Intelligence layer (entity graph, memory, skills, contracts,
@@ -499,6 +510,7 @@ class AppDatabase {
     await _applyV25(db);
     await _applyV26(db);
     await _applyV27(db);
+    await _applyV28(db);
 
     await db.execute(
         'CREATE INDEX idx_tasks_status ON tasks(status)');
@@ -1616,6 +1628,157 @@ class AppDatabase {
       'CREATE UNIQUE INDEX IF NOT EXISTS api_operations_name '
       'ON api_operations(connection_id, name)',
     );
+  }
+
+  /// Schema v28: the proactive layer - what Exa notices, thinks and wants to
+  /// do while nobody is asking it anything.
+  ///
+  /// - `agent_activity`: one leased row per agent turn in flight, written by
+  ///   whichever isolate runs it. The chat screen, the overlay and the voice
+  ///   session each kept their own in-memory "sending" flag, which the
+  ///   background isolate cannot see; this is the one place every isolate can
+  ///   ask "is Exa busy?". The fixed id `brain` doubles as the lock that stops
+  ///   two isolates thinking at once.
+  /// - `brain_signals`: facts noticed in code (a task overdue, a day
+  ///   overbooked, an order put on hold). `signal_key` is UNIQUE so the same
+  ///   fact noticed on every tick is one row, not one per tick.
+  /// - `insights`: what Exa concluded and wants the user to see - an
+  ///   observation, a suggestion or a question.
+  /// - `approvals`: what Exa wants to *do*, as tool calls waiting for a yes.
+  ///   Nothing in the background acts on its own judgement; it proposes here.
+  /// - `api_watches` / `api_snapshots`: read operations on a connected system
+  ///   that Exa checks while idle, and a compact record of each check (ids,
+  ///   hashes and the watched fields only) so the next check can say what
+  ///   changed without the model comparing two raw dumps.
+  /// - `tasks.estimate_minutes`: how long a task should take, so a plan can
+  ///   be more than a list in due-date order.
+  static Future<void> _applyV28(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS agent_activity (
+          id TEXT PRIMARY KEY,
+          surface TEXT NOT NULL,
+          started_at TEXT NOT NULL,
+          lease_until TEXT NOT NULL,
+          detail TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS brain_signals (
+          id TEXT PRIMARY KEY,
+          signal_key TEXT NOT NULL UNIQUE,
+          source TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          title TEXT NOT NULL,
+          detail TEXT,
+          refs_json TEXT,
+          data_json TEXT,
+          persistent INTEGER NOT NULL DEFAULT 1,
+          external_content INTEGER NOT NULL DEFAULT 0,
+          first_seen_at TEXT NOT NULL,
+          last_seen_at TEXT NOT NULL,
+          resolved_at TEXT,
+          consumed_at TEXT
+      )
+    ''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_brain_signals_open '
+        'ON brain_signals(resolved_at, consumed_at)');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS insights (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          title TEXT NOT NULL,
+          body TEXT,
+          priority TEXT NOT NULL DEFAULT 'normal',
+          source TEXT NOT NULL,
+          signal_kind TEXT,
+          signal_keys_json TEXT,
+          refs_json TEXT,
+          options_json TEXT,
+          answer TEXT,
+          status TEXT NOT NULL DEFAULT 'new',
+          dedupe_key TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          expires_at TEXT
+      )
+    ''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_insights_status '
+        'ON insights(status, created_at)');
+    await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_insights_dedupe '
+        'ON insights(dedupe_key) WHERE dedupe_key IS NOT NULL');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS approvals (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          reason TEXT,
+          source TEXT NOT NULL,
+          signal_kind TEXT,
+          actions_json TEXT NOT NULL,
+          signal_keys_json TEXT,
+          refs_json TEXT,
+          plan_date TEXT,
+          external_content INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'pending',
+          result_json TEXT,
+          error_message TEXT,
+          dismiss_reason TEXT,
+          dedupe_key TEXT,
+          notified_at TEXT,
+          created_at TEXT NOT NULL,
+          decided_at TEXT,
+          expires_at TEXT
+      )
+    ''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_approvals_status '
+        'ON approvals(status, created_at)');
+    // One proposal per thing. A dismissed proposal keeps its key, which is
+    // what stops Exa asking the same question again on the next pass.
+    await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_dedupe '
+        'ON approvals(dedupe_key) WHERE dedupe_key IS NOT NULL');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS api_watches (
+          id TEXT PRIMARY KEY,
+          connection_id TEXT NOT NULL
+              REFERENCES api_connections(id) ON DELETE CASCADE,
+          operation_name TEXT NOT NULL,
+          title TEXT NOT NULL,
+          params_json TEXT,
+          id_field TEXT,
+          fields_json TEXT,
+          interval_minutes INTEGER NOT NULL DEFAULT 60,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          last_checked_at TEXT,
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS api_snapshots (
+          id TEXT PRIMARY KEY,
+          watch_id TEXT NOT NULL
+              REFERENCES api_watches(id) ON DELETE CASCADE,
+          taken_at TEXT NOT NULL,
+          item_count INTEGER NOT NULL,
+          items_json TEXT NOT NULL,
+          metrics_json TEXT,
+          truncated INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_api_snapshots_watch '
+        'ON api_snapshots(watch_id, taken_at)');
+
+    // Fixture databases in the migration tests can predate `tasks`; a fresh
+    // install creates it in _onCreate before this runs.
+    final tasks = await db.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'");
+    if (tasks.isNotEmpty) {
+      final columns = await db.rawQuery('PRAGMA table_info(tasks)');
+      if (!columns.any((c) => c['name'] == 'estimate_minutes')) {
+        await db
+            .execute('ALTER TABLE tasks ADD COLUMN estimate_minutes INTEGER');
+      }
+    }
   }
 
   /// Schema v5: high-risk phone-calendar writes the user must approve

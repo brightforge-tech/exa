@@ -6,7 +6,13 @@ import '../agent/orchestrator/agent_orchestrator.dart';
 import '../agent/tools/tool_registry.dart';
 import '../data/database/app_database.dart';
 import '../data/repositories/idempotency_repository.dart';
+import '../agent/brain/approval_executor.dart';
+import '../agent/brain/brain_pass.dart';
 import '../data/repositories/api_connection_repository.dart';
+import '../data/repositories/api_watch_repository.dart';
+import '../data/repositories/approval_repository.dart';
+import '../data/repositories/brain_signal_repository.dart';
+import '../data/repositories/insight_repository.dart';
 import '../services/api/api_connector.dart';
 import '../data/repositories/attachment_repository.dart';
 import '../data/repositories/audit_repository.dart';
@@ -337,4 +343,33 @@ final Provider<AgentOrchestrator> agentOrchestratorProvider =
       // endpoint they configured.
       audioTranscriber: ref.watch(audioTranscriberProvider),
       intelligence: ref.watch(agentIntelligenceProvider),
+    ));
+
+// ---------------------------------------------------------------------------
+// The proactive layer: what Exa notices, concludes and wants to do.
+
+final approvalRepositoryProvider =
+    Provider((ref) => ApprovalRepository(ref.watch(appDatabaseProvider)));
+final insightRepositoryProvider =
+    Provider((ref) => InsightRepository(ref.watch(appDatabaseProvider)));
+final brainSignalRepositoryProvider =
+    Provider((ref) => BrainSignalRepository(ref.watch(appDatabaseProvider)));
+final apiWatchRepositoryProvider =
+    Provider((ref) => ApiWatchRepository(ref.watch(appDatabaseProvider)));
+
+/// Runs what the user approves, through the same tool registry chat uses.
+final approvalExecutorProvider = Provider((ref) => ApprovalExecutor(
+      registry: ref.watch(toolRegistryProvider),
+      approvals: ref.watch(approvalRepositoryProvider),
+      signals: ref.watch(brainSignalRepositoryProvider),
+      insights: ref.watch(insightRepositoryProvider),
+      settings: ref.watch(settingsRepositoryProvider),
+    ));
+
+/// "Think now", run in the app's own isolate with the app's orchestrator.
+final brainPassProvider = Provider((ref) => BrainPass(
+      database: ref.watch(appDatabaseProvider),
+      notifications: ref.watch(notificationServiceProvider),
+      orchestratorFactory: () => ref.read(agentOrchestratorProvider),
+      connector: ref.watch(apiConnectorProvider),
     ));

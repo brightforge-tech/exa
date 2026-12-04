@@ -1,6 +1,7 @@
 import 'package:workmanager/workmanager.dart';
 
 import '../../agent/behaviors/notification_policy.dart';
+import '../../agent/brain/brain_pass.dart';
 import '../../agent/orchestrator/agent_intelligence.dart';
 import '../../agent/orchestrator/agent_orchestrator.dart';
 import '../../agent/tools/tool_registry.dart';
@@ -164,6 +165,23 @@ Future<void> runBackgroundPass({
     final again = shouldRunAgain?.call() ?? false;
     if (executed == 0 && !again) break;
     if ((await JobRepository(database).listDue()).isEmpty) break;
+  }
+
+  // Exa's own thinking, with whatever time the user's jobs left. The pass
+  // checks for itself that nothing else needs the model - no job running or
+  // due, no turn in flight, no conversation in the last few minutes - and
+  // stops if one starts. Never fails the tick: it records its own errors.
+  final left = budget - DateTime.now().difference(startedAt);
+  if (left >= JobRunner.minRunSlice) {
+    try {
+      await BrainPass(
+        database: database,
+        notifications: notifications,
+        orchestratorFactory: runner.orchestratorFactory,
+      ).run(budget: left);
+    } catch (_) {
+      // Recorded inside the pass; a failure here must not cost the tick.
+    }
   }
 
   // Keep the phone's push connection alive. The device plugin is

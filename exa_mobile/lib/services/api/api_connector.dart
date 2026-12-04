@@ -224,6 +224,7 @@ class ApiConnector {
     Map<String, Object?> params = const {},
     Object? body,
     String? secret,
+    bool fitForModel = true,
   }) async {
     final request = plan(
       connection: connection,
@@ -267,7 +268,12 @@ class ApiConnector {
     }
     final text = utf8.decode(bytes, allowMalformed: true);
     final contentType = response.headers['content-type'] ?? '';
-    final (decoded, truncated) = _shrink(text, contentType, cut);
+    // [fitForModel] false is for code that reads the whole answer itself (a
+    // watch diffing every record): the byte cap still applies, the
+    // character budget meant for a model's context does not.
+    final (decoded, truncated) = fitForModel
+        ? _shrink(text, contentType, cut)
+        : _decodeWhole(text, contentType, cut);
     return ApiCallResult(
       statusCode: response.statusCode,
       body: decoded,
@@ -342,6 +348,17 @@ class ApiConnector {
   /// Decodes JSON and trims it to [maxResultChars], keeping its shape: a
   /// list keeps its first items, an object keeps its keys and trims its
   /// largest list. Text is clipped.
+  static (Object?, bool) _decodeWhole(
+      String text, String contentType, bool cut) {
+    if (text.trim().isEmpty) return (null, cut);
+    if (!cut) {
+      try {
+        return (jsonDecode(text), false);
+      } catch (_) {}
+    }
+    return (text, cut);
+  }
+
   static (Object?, bool) _shrink(String text, String contentType, bool cut) {
     if (text.trim().isEmpty) return (null, false);
     Object? json;

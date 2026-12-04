@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/models/api_connection.dart';
+import '../../data/models/api_watch.dart';
 import '../../data/repositories/api_connection_repository.dart';
 import '../../services/api/api_connector.dart';
 import '../../services/api/openapi_importer.dart';
@@ -153,6 +154,9 @@ class BusinessSystemDetailScreen extends ConsumerWidget {
                 children: [
                   _ConnectionSummary(connection: connection),
                   const Divider(),
+                  _WatchesSection(
+                      connection: connection, operations: operations),
+                  const Divider(),
                   if (operations.isEmpty)
                     Padding(
                       padding: const EdgeInsets.all(24),
@@ -227,6 +231,181 @@ class BusinessSystemDetailScreen extends ConsumerWidget {
         detail: {'connection': connection.name});
     ref.invalidate(_connectionsProvider);
     if (context.mounted) context.pop();
+  }
+}
+
+final _watchesProvider =
+    FutureProvider.autoDispose.family<List<ApiWatch>, String>((ref, id) =>
+        ref.watch(apiWatchRepositoryProvider).list(connectionId: id));
+
+/// What Exa keeps an eye on in this system while idle. Each watch is one
+/// read operation; Exa compares each check with the last and raises what
+/// changed. It never writes anything on its own.
+class _WatchesSection extends ConsumerWidget {
+  const _WatchesSection({required this.connection, required this.operations});
+
+  final ApiConnection connection;
+  final List<ApiOperation> operations;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final watches = ref.watch(_watchesProvider(connection.id)).value ??
+        const <ApiWatch>[];
+    final theme = Theme.of(context);
+    final reads = [
+      for (final op in operations)
+        if (op.enabled && op.effect == ApiEffect.read) op,
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
+          child: Row(
+            children: [
+              Expanded(
+                  child: Text('Watches', style: theme.textTheme.titleSmall)),
+              if (reads.isNotEmpty)
+                TextButton.icon(
+                  icon: const Icon(Icons.visibility_outlined, size: 18),
+                  label: const Text('Add watch'),
+                  onPressed: () => _addWatch(context, ref, reads),
+                ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
+          child: Text(
+            watches.isEmpty
+                ? 'Exa can check a read operation while idle and tell you '
+                    'what changed - new orders, invoices going overdue, '
+                    'stock running low.'
+                : 'Checked while Exa is idle. Changes show up in Today and, '
+                    'when Exa suggests an action, in Approvals.',
+            style: theme.textTheme.bodySmall
+                ?.copyWith(color: ExaColors.textSecondary),
+          ),
+        ),
+        for (final watch in watches)
+          SwitchListTile(
+            value: watch.enabled,
+            title: Text(watch.title),
+            subtitle: Text(
+              [
+                watch.operationName,
+                'every ${watch.intervalMinutes} min',
+                if (watch.lastCheckedAt != null)
+                  'checked ${_ago(watch.lastCheckedAt!)}',
+                if (watch.lastError != null) watch.lastError!,
+              ].join(' · '),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: watch.lastError == null
+                  ? null
+                  : const TextStyle(color: ExaColors.error),
+            ),
+            secondary: IconButton(
+              tooltip: 'Remove watch',
+              icon: const Icon(Icons.delete_outline),
+              onPressed: () async {
+                await ref.read(apiWatchRepositoryProvider).delete(watch.id);
+                ref.invalidate(_watchesProvider(connection.id));
+              },
+            ),
+            onChanged: (on) async {
+              await ref
+                  .read(apiWatchRepositoryProvider)
+                  .setEnabled(watch.id, on);
+              ref.invalidate(_watchesProvider(connection.id));
+            },
+          ),
+      ],
+    );
+  }
+
+  static String _ago(DateTime when) {
+    final minutes = DateTime.now().difference(when).inMinutes;
+    if (minutes < 1) return 'just now';
+    if (minutes < 60) return '$minutes min ago';
+    if (minutes < 48 * 60) return '${minutes ~/ 60} h ago';
+    return '${minutes ~/ (24 * 60)} days ago';
+  }
+
+  Future<void> _addWatch(
+      BuildContext context, WidgetRef ref, List<ApiOperation> reads) async {
+    var selected = reads.first;
+    final title = TextEditingController();
+    final fields = TextEditingController();
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setState) => AlertDialog(
+          title: const Text('Watch an operation'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<ApiOperation>(
+                initialValue: selected,
+                isExpanded: true,
+                items: [
+                  for (final op in reads)
+                    DropdownMenuItem(
+                      value: op,
+                      child: Text(op.summary.isEmpty
+                          ? op.name
+                          : '${op.name} - ${op.summary}',
+                          overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: (op) => setState(() => selected = op ?? selected),
+              ),
+              TextField(
+                controller: title,
+                decoration: const InputDecoration(
+                    labelText: 'Name', hintText: 'Open orders'),
+              ),
+              TextField(
+                controller: fields,
+                decoration: const InputDecoration(
+                  labelText: 'Fields that matter (optional)',
+                  hintText: 'status, amount',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('Cancel')),
+            FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: const Text('Watch')),
+          ],
+        ),
+      ),
+    );
+    if (go != true) return;
+    if (selected.params.any((p) => p.required)) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('That operation needs inputs. Ask Exa in chat to '
+                'watch it with the values you want.')));
+      }
+      return;
+    }
+    await ref.read(apiWatchRepositoryProvider).create(
+          connectionId: connection.id,
+          operationName: selected.name,
+          title: title.text.trim().isEmpty
+              ? (selected.summary.isEmpty ? selected.name : selected.summary)
+              : title.text.trim(),
+          fields: [
+            for (final f in fields.text.split(','))
+              if (f.trim().isNotEmpty) f.trim(),
+          ],
+        );
+    ref.invalidate(_watchesProvider(connection.id));
   }
 }
 

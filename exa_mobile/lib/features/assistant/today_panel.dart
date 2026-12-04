@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
 import '../../data/models/email_item.dart';
+import '../../data/models/insight.dart';
 import '../../data/models/reminder.dart';
 import '../../data/models/schedule_item.dart';
 import '../../data/models/task_item.dart';
@@ -18,6 +19,8 @@ class TodayDashboard {
     required this.events,
     required this.reminders,
     required this.undigestedEmails,
+    this.insights = const [],
+    this.waitingApprovals = 0,
   });
 
   final List<TaskItem> overdue;
@@ -28,12 +31,20 @@ class TodayDashboard {
   final List<MapEntry<Reminder, DateTime>> reminders;
   final List<EmailItem> undigestedEmails;
 
+  /// What Exa noticed on its own and wants the user to see.
+  final List<Insight> insights;
+
+  /// Actions Exa proposed that are waiting for a yes.
+  final int waitingApprovals;
+
   bool get isEmpty =>
       overdue.isEmpty &&
       dueToday.isEmpty &&
       events.isEmpty &&
       reminders.isEmpty &&
-      undigestedEmails.isEmpty;
+      undigestedEmails.isEmpty &&
+      insights.isEmpty &&
+      waitingApprovals == 0;
 
   int get scheduleCount => events.length + reminders.length;
 }
@@ -58,6 +69,13 @@ final todayDashboardProvider =
       .watch(reminderRepositoryProvider)
       .occurrencesBetween(startOfDay, startOfTomorrow);
   final undigested = await ref.watch(emailRepositoryProvider).undigested();
+  // The proactive layer is extra: a failure there must not cost the panel.
+  var insights = const <Insight>[];
+  var waiting = 0;
+  try {
+    insights = await ref.watch(insightRepositoryProvider).listOpen(limit: 4);
+    waiting = await ref.watch(approvalRepositoryProvider).waitingCount();
+  } catch (_) {}
 
   return TodayDashboard(
     overdue: overdue,
@@ -65,6 +83,8 @@ final todayDashboardProvider =
     events: events,
     reminders: reminders,
     undigestedEmails: undigested,
+    insights: insights,
+    waitingApprovals: waiting,
   );
 });
 
@@ -92,6 +112,7 @@ class TodayPanel extends ConsumerStatefulWidget {
     super.key,
     required this.onOpenRoute,
     required this.onDigestEmails,
+    this.onAnswer,
   });
 
   /// Opens an app route (e.g. /schedule, /tasks) when a section is tapped.
@@ -99,6 +120,10 @@ class TodayPanel extends ConsumerStatefulWidget {
 
   /// Kicks off an email-digest turn in the chat.
   final VoidCallback onDigestEmails;
+
+  /// Sends the user's answer to one of Exa's questions as a chat message,
+  /// so acting on it happens in a turn with the user present.
+  final void Function(String text)? onAnswer;
 
   @override
   ConsumerState<TodayPanel> createState() => _TodayPanelState();
@@ -155,6 +180,22 @@ class _TodayPanelState extends ConsumerState<TodayPanel> {
   Future<void> _markEmailRead(String id) async {
     await ref.read(emailRepositoryProvider).markDigested(id);
     ref.invalidate(todayDashboardProvider);
+  }
+
+  Future<void> _dismissInsight(Insight insight) async {
+    await ref.read(insightRepositoryProvider).dismiss(insight.id);
+    // Dismissing the same kind again and again teaches Exa to stop.
+    final kind = insight.signalKind;
+    if (kind != null) {
+      await ref.read(approvalExecutorProvider).learnFromDismissal(kind);
+    }
+    ref.invalidate(todayDashboardProvider);
+  }
+
+  Future<void> _answer(Insight insight, String option) async {
+    await ref.read(insightRepositoryProvider).answer(insight.id, option);
+    ref.invalidate(todayDashboardProvider);
+    widget.onAnswer?.call('You asked: "${insight.title}" My answer: $option');
   }
 
   @override
@@ -230,6 +271,9 @@ class _TodayPanelState extends ConsumerState<TodayPanel> {
 
   static String _summary(TodayDashboard d) {
     final parts = <String>[];
+    if (d.waitingApprovals > 0) {
+      parts.add('${d.waitingApprovals} to approve');
+    }
     if (d.scheduleCount > 0) {
       parts.add('${d.scheduleCount} on schedule');
     }
@@ -249,6 +293,19 @@ class _TodayPanelState extends ConsumerState<TodayPanel> {
     ]..sort((a, b) => a.time.compareTo(b.time));
 
     return [
+      if (d.waitingApprovals > 0)
+        _PanelRow(
+          icon: Icons.verified_user_outlined,
+          title: d.waitingApprovals == 1
+              ? '1 action waiting for your approval'
+              : '${d.waitingApprovals} actions waiting for your approval',
+          trailing: const Icon(Icons.chevron_right,
+              size: 20, color: ExaColors.textSecondary),
+          onTap: () => widget.onOpenRoute('/settings/pending'),
+        ),
+      if (d.insights.isNotEmpty)
+        _SectionLabel('Exa suggests', color: ExaColors.spark),
+      for (final insight in d.insights) _insightRow(theme, insight),
       if (rows.isNotEmpty)
         _SectionLabel('Schedule', onTap: () => widget.onOpenRoute('/schedule')),
       for (final row in rows)
@@ -296,6 +353,90 @@ class _TodayPanelState extends ConsumerState<TodayPanel> {
           ),
       ],
     ];
+  }
+
+  Widget _insightRow(ThemeData theme, Insight insight) {
+    final icon = switch (insight.kind) {
+      Insight.kindQuestion => Icons.help_outline,
+      Insight.kindSuggestion => Icons.lightbulb_outline,
+      _ => Icons.auto_awesome_outlined,
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _PanelRow(
+          icon: icon,
+          title: insight.title,
+          subtitle: insight.body,
+          subtitleColor: insight.priority == 'high' ? ExaColors.warning : null,
+          trailing: _RowIconButton(
+            icon: Icons.close,
+            tooltip: 'Dismiss',
+            onTap: () => _dismissInsight(insight),
+          ),
+          onTap: () => _showInsight(theme, insight),
+        ),
+        if (insight.isQuestion && insight.options.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(left: 28, bottom: 4),
+            child: Wrap(
+              spacing: 6,
+              children: [
+                for (final option in insight.options)
+                  ActionChip(
+                    label: Text(option),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => _answer(insight, option),
+                  ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  void _showInsight(ThemeData theme, Insight insight) {
+    ref.read(insightRepositoryProvider).markSeen([insight.id]).ignore();
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (context) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(insight.title, style: theme.textTheme.titleMedium),
+            if (insight.body != null) ...[
+              const SizedBox(height: 8),
+              Text(insight.body!),
+            ],
+            const SizedBox(height: 16),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: () {
+                    Navigator.pop(context);
+                    _dismissInsight(insight);
+                  },
+                  child: const Text('Dismiss'),
+                ),
+                if (widget.onAnswer != null)
+                  FilledButton(
+                    onPressed: () {
+                      Navigator.pop(context);
+                      widget.onAnswer!(
+                          'About what you noticed: "${insight.title}" - '
+                          'what do you suggest?');
+                    },
+                    child: const Text('Ask Exa'),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _taskRow(TaskItem task, {required bool overdue}) => _PanelRow(

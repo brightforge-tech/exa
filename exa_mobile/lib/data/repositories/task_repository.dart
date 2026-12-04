@@ -17,6 +17,7 @@ class TaskRepository {
     DateTime? dueAt,
     String? recurrenceRule,
     String createdBy = 'user',
+    int? estimateMinutes,
   }) async {
     final now = DateTime.now();
     final task = TaskItem(
@@ -29,6 +30,7 @@ class TaskRepository {
       recurrenceRule: recurrenceRule,
       source: createdBy,
       createdBy: createdBy,
+      estimateMinutes: estimateMinutes,
       createdAt: now,
       updatedAt: now,
     );
@@ -107,6 +109,7 @@ class TaskRepository {
     String? priority,
     String? category,
     DateTime? dueAt,
+    int? estimateMinutes,
   }) async {
     final existing = await getById(id);
     if (existing == null) return null;
@@ -117,6 +120,7 @@ class TaskRepository {
       priority: priority,
       category: category,
       dueAt: dueAt,
+      estimateMinutes: estimateMinutes,
       // Stamped on the transition only. Marking an already completed task
       // completed again must not move it to today, now that the model reads
       // this to answer "what did I finish today?".

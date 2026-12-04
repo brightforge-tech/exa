@@ -74,6 +74,11 @@ class ToolLabels {
     'delete_api_record':
         ('Deleted in connected system', 'delete something in a connected '
             'system'),
+    'create_api_watch':
+        ('Started watching', 'keep an eye on something in a connected '
+            'system'),
+    'list_api_watches': ('Checked watches', 'list what Exa is watching'),
+    'delete_api_watch': ('Stopped watching', 'stop watching something'),
     'list_workflows': ('Listed workflows', 'list saved workflows'),
     'create_workflow': ('Saved workflow', 'save a workflow'),
     'delete_workflow': ('Removed workflow', 'remove a saved workflow'),

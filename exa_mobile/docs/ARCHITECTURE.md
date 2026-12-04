@@ -9,8 +9,8 @@ several things are built the way they are. The "why" sections are the ones
 worth reading before changing anything — most of them exist because the
 obvious design failed in a specific way.
 
-**Scale:** ~211 Dart files in `lib/`, 53 test files, 760 tests. SQLite schema
-v22. 59 agent tools across 11 domains. 4 workflow skills. 4 AI providers.
+**Scale:** ~282 Dart files in `lib/`, 91 test files, ~1,330 tests. SQLite
+schema v28. 59 agent tools across 11 domains. 4 workflow skills. 4 AI providers.
 
 ---
 
@@ -57,7 +57,7 @@ lib/
 │   └── models/            turn contract, execution report, records, results
 │
 ├── data/                  (36 files) storage
-│   ├── database/          schema + migrations (v20), write coordinator
+│   ├── database/          schema + migrations (v28), write coordinator
 │   ├── models/            row models with toRow/fromRow/toAgentJson
 │   ├── repositories/      all SQL lives here
 │   └── secure_storage.dart  one shared secure-storage configuration
@@ -1906,9 +1906,126 @@ undone by dragging it off.
 
 ---
 
+## 8c. The proactive layer ("the brain")
+
+Exa thinks on its own while nobody needs it: it notices what matters in tasks,
+calendar and connected systems, plans the day and week, and raises
+suggestions and questions. **It proposes; the user triggers.** Nothing it
+decides runs until the user approves it in Settings > Approvals.
+
+Code lives in `agent/brain/`. One `BrainPass` runs at the end of each
+background wake-up (`runBackgroundPass`, after the job loop, with what is left
+of the time slice), and on demand from "Think now" on the Approvals screen.
+
+### Only when idle — decided in the database
+
+The pass yields to scheduled runs and conversations. The chat screen, overlay
+and voice session each keep an in-memory `sending` flag that the background
+isolate cannot see, so "busy" is durable state instead:
+
+- `AgentOrchestrator.run` claims a row in `agent_activity` (surface
+  `interactive`, or `scheduled` when unattended) for the length of the turn.
+  Claims are **leased** (15 min, renewed every 5): a turn killed mid-flight
+  cannot clear its row, and a flag that outlived its turn would stop Exa
+  thinking for good.
+- `BrainIdleCheck.busyReason` checks, in order: a live job-run lease, a job
+  that is due (the user's jobs always go first), any live turn claim, and a
+  user chat message newer than the idle window (default 5 min — a chat is a
+  conversation, not one turn).
+- One pass at a time across isolates: a fixed `brain` lock row, taken in a
+  transaction, that does not itself count as busy.
+- The pass re-checks before each watch and before the model call, and stops
+  (`THINKING_PREEMPTED`) when someone starts talking. Everything it writes is
+  keyed, so stopping halfway leaves nothing half-done.
+
+"Think now" ignores the interval and the recent-chat window — the user asking
+is the point — but still never runs beside a scheduled job.
+
+### Signals → judgement → insights and approvals
+
+1. **Signals, in code.** `TaskSignals` (overdue, due within 48 h with no time
+   set aside, untouched for 14 days, overloaded day, calendar clash) and
+   `ApiWatchRunner` write `brain_signals`. *Persistent* signals are facts:
+   `observe(source, seen)` resolves any that stopped being true. *Events*
+   (a watch change) are recorded once by key and close when handled.
+2. **Plans, in code.** `DayPlanner` lays out tasks around events and board
+   cards on a 30-minute grid within working hours: today's plan in the
+   morning, tomorrow's in the evening, the week's on Sunday afternoon or
+   Monday morning. Arithmetic over a calendar is the one thing a model can
+   double-book, so no model is involved. A plan is an approval of
+   `plan_day_item` calls — the board does not change, and no reminder alarm
+   moves, until it is accepted.
+3. **Judgement, one model call.** `AgentOrchestrator.think` (no tools, no
+   turn claim) reads the new signals plus context and answers JSON:
+   insights (observation / suggestion / question) and proposed actions.
+   `BrainJudgement.parse` treats the answer as data: every call is checked
+   against a short list of proposable tools, the real tool schema, the
+   records it names, and the connection's write operations. Destructive,
+   purchase and self-modifying tools are never proposed. Anything that fails
+   is dropped and logged (`BRAIN_PROPOSALS_REJECTED`), never repaired by
+   guessing. With no usable model, `BrainJudgement.fallback` writes plain
+   observations in code and proposes nothing.
+4. **Notify once.** New approvals produce one notification on the
+   `exa_approvals` channel, updated in place, at most 6 a day; quiet hours
+   apply. The items wait on the screen either way.
+
+### Approving is the user saying yes
+
+`ApprovalExecutor.approve` claims the row with a status-guarded update (two
+taps cannot run it twice), then runs each call through
+`ToolRegistry.execute` as an **interactive** call with approval provenance —
+every gate, permission switch, schema check and log entry applies exactly as
+in chat. Failures are recorded on the approval, not hidden. Approvals built
+from untrusted connected-system data carry `external_content` and ask for a
+second confirmation.
+
+### Not asking twice, and learning to stop
+
+- Approvals and insights carry a dedupe key under a unique partial index. A
+  dismissed proposal is an answer: the same one is never queued again.
+- Three dismissals of one signal kind within 14 days, with none of it
+  approved or kept, mute that kind for 14 days (`brain.muted.<kind>`). The
+  mute lapses because an inferred preference is a hypothesis; Settings >
+  Proactive Exa lists them with "Bring back".
+- Caps: 3 questions a day, 5 insights and 4 proposals per pass, passes at
+  least 15 minutes apart.
+- Housekeeping each pass: expired approvals and insights close; a proposal
+  whose facts resolved is marked `stale` (still approvable, with a warning).
+
+### Watching connected systems
+
+An `api_watches` row names a **read** operation, its parameters, the field
+that identifies a record (guessed when unset), and the fields that matter.
+`ApiWatchRunner.check` calls it with `fitForModel: false` (the byte cap still
+applies), reduces the records to id → watched fields + sha1, and compares with
+the last snapshot **in code** — the model is handed the difference, never two
+answers to compare. Fields that change on every save (`updated_at`, `etag`,
+`version`…) are ignored unless chosen. A count or chosen total is a "shift"
+only against the median of at least 3 recent checks, and only when it moves by
+≥ 3 and ≥ 25%. Snapshots hold up to 2,000 records; 30 are kept per watch.
+
+A watch only ever reads: the runner refuses an operation that has since been
+reclassified as a write. Changes from an untrusted connection are signals
+marked external content. A failing watch is one persistent `watch_failing`
+signal that resolves itself when the watch works again. The agent manages
+watches with `create_api_watch`, `list_api_watches` and `delete_api_watch`;
+for a newly connected system the pass proposes up to three watches worth
+having, once.
+
+### Where it shows
+
+- **Approvals** (Settings, also the notification target): proposals with their
+  reason and steps, Approve / Dismiss (with an optional reason), and history.
+- **Today panel**: "Exa suggests" (insights, with answer chips for questions
+  that go straight into chat) and a count of actions waiting.
+- **Planning board**: a banner when a plan for that day is waiting.
+- **Business system detail**: its watches, last check and error.
+
+---
+
 ## 9. Data layer
 
-SQLite via sqflite, schema **v22**, 43 tables. Migrations are numbered
+SQLite via sqflite, schema **v28**. Migrations are numbered
 `_applyVN` and run in order; `_onCreate` calls them all so a fresh install and
 an upgraded one converge.
 
@@ -1925,6 +2042,10 @@ Table groups:
   `idempotency_records`, `replay_traces`, `evaluation_scenarios` (+ results)
 - **Operations** — `scheduled_jobs`, `job_runs`, `diagnostic_events`,
   `settings`, `pending_calendar_events`
+- **Connected systems** (v27) — `api_connections`, `api_operations`
+- **Proactive layer** (v28, §8c) — `agent_activity`, `brain_signals`,
+  `insights`, `approvals`, `api_watches`, `api_snapshots`; plus
+  `tasks.estimate_minutes`
 
 **Migration rule:** a migration must tolerate a missing table. Very old
 databases (and the migration tests' hand-built fixtures) predate several of

@@ -31,6 +31,13 @@ class TaskItem {
   /// Ref ("calendarId:eventId") of this task's mirror on the phone calendar,
   /// or null when it has not been mirrored there.
   final String? deviceEventId;
+
+  /// How long the task should take, in minutes, or null when nobody has
+  /// said. The planner uses it to size a block on the board; without one it
+  /// assumes [defaultEstimateMinutes] and says so.
+  final int? estimateMinutes;
+  static const defaultEstimateMinutes = 30;
+
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -47,6 +54,7 @@ class TaskItem {
     this.source = 'user',
     this.createdBy = 'user',
     this.deviceEventId,
+    this.estimateMinutes,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -68,6 +76,7 @@ class TaskItem {
     DateTime? dueAt,
     DateTime? completedAt,
     String? recurrenceRule,
+    int? estimateMinutes,
     DateTime? updatedAt,
   }) {
     return TaskItem(
@@ -83,6 +92,7 @@ class TaskItem {
       source: source,
       createdBy: createdBy,
       deviceEventId: deviceEventId,
+      estimateMinutes: estimateMinutes ?? this.estimateMinutes,
       createdAt: createdAt,
       updatedAt: updatedAt ?? DateTime.now(),
     );
@@ -101,6 +111,7 @@ class TaskItem {
         'source': source,
         'created_by': createdBy,
         'device_event_id': deviceEventId,
+        'estimate_minutes': estimateMinutes,
         'created_at': createdAt.toIso8601String(),
         'updated_at': updatedAt.toIso8601String(),
       };
@@ -118,6 +129,7 @@ class TaskItem {
         source: row['source'] as String? ?? 'user',
         createdBy: row['created_by'] as String? ?? 'user',
         deviceEventId: row['device_event_id'] as String?,
+        estimateMinutes: (row['estimate_minutes'] as num?)?.toInt(),
         createdAt: _parseDate(row['created_at']) ?? DateTime.now(),
         updatedAt: _parseDate(row['updated_at']) ?? DateTime.now(),
       );
@@ -144,6 +156,7 @@ class TaskItem {
         },
         if (recurrenceRule != null) 'recurrence_rule': recurrenceRule,
         if (deviceEventId != null) 'on_phone_calendar': true,
+        if (estimateMinutes != null) 'estimate_minutes': estimateMinutes,
       };
 
   static DateTime? _parseDate(Object? value) =>

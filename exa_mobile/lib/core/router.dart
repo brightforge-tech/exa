@@ -11,6 +11,7 @@ import '../features/planning/daily_plan_board_screen.dart';
 import '../features/reminders/reminders_screen.dart';
 import '../features/schedule/schedule_screen.dart';
 import '../features/settings/accounts_screen.dart';
+import '../features/settings/proactive_settings_screen.dart';
 import '../features/settings/ai_provider_screen.dart';
 import '../features/settings/audit_screen.dart';
 import '../features/settings/behaviors_screen.dart';
@@ -121,6 +122,11 @@ final routerProvider = Provider<GoRouter>((ref) {
                   path: 'pending',
                   builder: (context, state) =>
                       const PendingApprovalsScreen(),
+                ),
+                GoRoute(
+                  path: 'proactive',
+                  builder: (context, state) =>
+                      const ProactiveSettingsScreen(),
                 ),
                 GoRoute(
                   path: 'emails',

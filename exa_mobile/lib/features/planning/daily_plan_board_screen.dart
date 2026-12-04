@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
+import '../../data/models/approval.dart';
 import '../../data/models/day_plan_entry.dart';
 import '../../data/models/schedule_item.dart';
 import '../../data/repositories/day_plan_repository.dart';
@@ -25,7 +27,9 @@ class DailyPlanBoardScreen extends ConsumerWidget {
     // will not refetch on its own. A task completed on another tab has to
     // show here the moment the user comes back.
     ref.listen(tabVisitTickProvider(3), (_, _) {
-      ref.invalidate(dayPlanBoardProvider);
+      ref
+        ..invalidate(dayPlanBoardProvider)
+        ..invalidate(proposedPlanProvider);
     });
     final day = ref.watch(planDayProvider);
     final boardAsync = ref.watch(dayPlanBoardProvider);
@@ -77,6 +81,7 @@ class DailyPlanBoardScreen extends ConsumerWidget {
         error: (error, _) => Center(child: Text('Error: $error')),
         data: (board) => Column(
           children: [
+            _ProposedPlanBanner(day: day),
             _BacklogStrip(board: board),
             const Divider(height: 1),
             _PlanSummary(board: board),
@@ -155,6 +160,78 @@ class DailyPlanBoardScreen extends ConsumerWidget {
 
 /// What is waiting to be planned. Cards are draggable onto the timeline; a
 /// tap places one at the next free slot for people who would rather not drag.
+/// The plan Exa proposed for [day] and the user has not decided on yet,
+/// from a day plan or from a week plan that covers it.
+final proposedPlanProvider =
+    FutureProvider.autoDispose.family<Approval?, DateTime>((ref, day) async {
+  final key = DayPlanEntry.dateKey(day);
+  try {
+    for (final approval
+        in await ref.watch(approvalRepositoryProvider).listWaiting()) {
+      if (approval.source != Approval.sourcePlanner) continue;
+      if (approval.actions.any((a) => a.input['date'] == key)) return approval;
+    }
+  } catch (_) {}
+  return null;
+});
+
+/// "Exa proposed a plan for this day" - nothing reaches the board until the
+/// user approves it, so the proposal is shown here, not drawn on the slots.
+class _ProposedPlanBanner extends ConsumerWidget {
+  const _ProposedPlanBanner({required this.day});
+
+  final DateTime day;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final approval = ref.watch(proposedPlanProvider(day)).value;
+    if (approval == null) return const SizedBox.shrink();
+    final key = DayPlanEntry.dateKey(day);
+    final blocks = [
+      for (final a in approval.actions)
+        if (a.input['date'] == key) a,
+    ];
+    final theme = Theme.of(context);
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+      padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+      decoration: BoxDecoration(
+        color: ExaColors.accentContainer,
+        borderRadius: BorderRadius.circular(ExaRadii.field),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.auto_awesome_outlined,
+              size: 18, color: ExaColors.onAccentContainer),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Exa proposed ${blocks.length} '
+                    'block${blocks.length == 1 ? '' : 's'} for this day',
+                    style: theme.textTheme.bodyMedium
+                        ?.copyWith(color: ExaColors.onAccentContainer)),
+                Text(
+                  blocks.take(3).map((b) => b.label ?? '').join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall
+                      ?.copyWith(color: ExaColors.onAccentContainer),
+                ),
+              ],
+            ),
+          ),
+          TextButton(
+            onPressed: () => context.push('/settings/pending'),
+            child: const Text('Review'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _BacklogStrip extends ConsumerWidget {
   const _BacklogStrip({required this.board});
 
