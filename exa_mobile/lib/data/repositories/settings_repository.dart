@@ -152,6 +152,47 @@ class SettingsRepository {
     return key != null && key.isNotEmpty;
   }
 
+  // ------------------------------------------- fast decisions (System One) --
+
+  static const _systemOneApiKeyStorageKey = 'system_one_api_key';
+  static const systemOneBaseUrlKey = 'system_one_base_url';
+  static const systemOneModelKey = 'system_one_model';
+
+  /// Where the System One decision model answers (Kev on the user's PC, or
+  /// TypeSafe's Jev), or null when none is set up.
+  Future<String?> getSystemOneBaseUrl() => getValue(systemOneBaseUrlKey);
+
+  Future<void> setSystemOneBaseUrl(String? url) async {
+    final value = url?.trim() ?? '';
+    if (value.isEmpty) {
+      await removeValue(systemOneBaseUrlKey);
+    } else {
+      await setValue(systemOneBaseUrlKey, value);
+    }
+  }
+
+  Future<String> getSystemOneModel() async =>
+      await getValue(systemOneModelKey) ?? 'kev-latest';
+
+  /// Bearer key for the decision model. A credential, so secure storage.
+  Future<String?> getSystemOneApiKey() async {
+    try {
+      return await _secureStorage.read(key: _systemOneApiKeyStorageKey);
+    } catch (e) {
+      if (isDecryptionFailure(e)) return null;
+      rethrow;
+    }
+  }
+
+  Future<void> setSystemOneApiKey(String? key) async {
+    if (key == null || key.trim().isEmpty) {
+      await _secureStorage.delete(key: _systemOneApiKeyStorageKey);
+    } else {
+      await _secureStorage.write(
+          key: _systemOneApiKeyStorageKey, value: key.trim());
+    }
+  }
+
   // -------------------------------------------------------- DeepSeek --
 
   static const aiDeepSeekModelKey = 'ai_deepseek_model';

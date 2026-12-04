@@ -75,6 +75,21 @@ full design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
   enforced inside the tool registry, a privacy dashboard, an audit log
   (permission changes, sharing, exports), JSON data export via the share
   sheet, and "Clear all data".
+- **Proactive layer** — a background *brain pass* runs while the app is idle
+  (never during a conversation or a running job). Code gathers signals:
+  overdue and slipping tasks, calendar clashes, overbooked days, and changes
+  found by *API watches* on connected business systems. A code-only planner
+  lays out the day and the week within your working hours. Then one model
+  call turns the signals into insights and proposed actions. Nothing it
+  proposes runs until you approve it in Settings → Approvals. Configure it
+  in Settings → Proactive Exa.
+- **Fast decisions (System One)** — optional. A small decision model on your
+  PC (Liquid AI d1-3B or Kev, via `tools/system_one/`) answers typed
+  questions with a probability. Exa uses it to filter watch-change noise,
+  judge task urgency, flag duplicate tasks, and help the chat router: it can
+  add a tool group the main router missed, or stand in when that router
+  fails. Decisions that would hide something only take effect after you
+  turn them on, and every decision is logged (`system_one_decisions`).
 - **Tool activity log** — every tool call (input, output, status, errors) in
   Settings → Tool activity.
 - **Safety** — destructive tools (delete task/event, create job) require an
@@ -109,7 +124,8 @@ Min Android: 8.0 (API 26) · Target: API 36 · Package: `com.brightforge.exa`
 ```
 lib/
 ├── agent/
-│   ├── orchestrator/   # tool-use loop, confirmation gating
+│   ├── brain/          # proactive brain pass, planner, fast decisions
+│   ├── orchestrator/   # tool-use loop, confirmation gating, routing
 │   ├── prompts/        # system prompt incl. active behavior rules
 │   └── tools/          # AgentTool definitions + ToolRegistry (validates,
 │                       #   executes, logs every call)

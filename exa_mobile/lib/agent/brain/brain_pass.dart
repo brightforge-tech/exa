@@ -20,8 +20,10 @@ import '../../data/repositories/diagnostics_repository.dart';
 import '../../data/repositories/insight_repository.dart';
 import '../../data/repositories/schedule_repository.dart';
 import '../../data/repositories/settings_repository.dart';
+import '../../data/repositories/system_one_decision_repository.dart';
 import '../../data/repositories/task_repository.dart';
 import '../../services/ai_client/ai_client.dart';
+import '../../services/ai_client/system_one_client.dart';
 import '../../services/api/api_connector.dart';
 import '../../services/api/api_watch_runner.dart';
 import '../../services/notifications/notification_service.dart';
@@ -29,6 +31,7 @@ import '../orchestrator/agent_orchestrator.dart';
 import 'brain_judgement.dart';
 import 'brain_settings.dart';
 import 'day_planner.dart';
+import 'fast_decisions.dart';
 import 'idle_check.dart';
 import 'task_signals.dart';
 
@@ -44,6 +47,8 @@ class BrainPassResult {
     this.usedModel = false,
     this.preempted = false,
     this.notified = false,
+    this.setAside = 0,
+    this.duplicatesFound = 0,
   });
 
   final bool ran;
@@ -60,6 +65,12 @@ class BrainPassResult {
   /// Stopped partway because the user started talking to Exa.
   final bool preempted;
   final bool notified;
+
+  /// Signals the fast decision model set aside before the judgement call.
+  final int setAside;
+
+  /// Likely duplicate tasks the fast decision model raised.
+  final int duplicatesFound;
 }
 
 /// Exa thinking on its own, while nothing else needs it.
@@ -73,7 +84,10 @@ class BrainPassResult {
 ///   3. Notice, in code: tasks and calendar, then connected-system watches.
 ///   4. Plan: propose today's / tomorrow's / the week's plan.
 ///   5. Judge: one model call over the new signals - or code alone, when no
-///      model is usable - into insights and proposed actions.
+///      model is usable - into insights and proposed actions. When a fast
+///      decision model is set up ([FastDecisions]), it first answers, fact
+///      by fact, whether each is worth that call, and checks new tasks for
+///      likely duplicates.
 ///   6. Tell the user, once, that actions are waiting.
 ///
 /// Between steps it checks again that Exa is still idle, and stops the moment
@@ -90,6 +104,7 @@ class BrainPass {
     this.notifications,
     this.orchestratorFactory,
     this.connector,
+    this.systemOne,
   })  : _database = database,
         settings = SettingsRepository(database),
         signals = BrainSignalRepository(database),
@@ -124,6 +139,10 @@ class BrainPass {
   /// Calls connected systems for watches. Defaulted per pass when null;
   /// injectable so tests answer from a recorded client.
   final ApiConnector? connector;
+
+  /// The fast decision model. Null reads it from settings each pass, so a
+  /// background isolate and the app see the same configuration.
+  final SystemOneClient? systemOne;
   static const _uuid = Uuid();
 
   /// The least time between two passes. Background wake-ups come every few
@@ -177,6 +196,8 @@ class BrainPass {
     var usedModel = false;
     var preempted = false;
     var notified = false;
+    var setAside = 0;
+    var duplicatesFound = 0;
     bool outOfTime() =>
         budget != null && clock.now().difference(startedAt) > budget;
     Future<bool> stillIdle() => this.stillIdle(config, force);
@@ -186,6 +207,23 @@ class BrainPass {
       await approvals.expireDue();
       await insights.expireDue();
       await signals.prune();
+      await SystemOneDecisionRepository(_database).prune();
+
+      // The fast decision model, when one is set up. Null means everything
+      // below runs as it always did.
+      FastDecisions? fast;
+      try {
+        fast = await FastDecisions.load(
+          database: _database,
+          settings: settings,
+          diagnostics: diagnostics,
+          tasks: tasks,
+          client: systemOne,
+        );
+      } catch (_) {
+        fast = null;
+      }
+      Future<bool> keepGoing() async => !outOfTime() && await stillIdle();
 
       // 3a. Tasks and calendar.
       final collected = await TaskSignals(
@@ -213,6 +251,12 @@ class BrainPass {
         if (result.signalRecorded) newSignals++;
       }
 
+      // 3c. New tasks that repeat an open one - only with a fast model.
+      if (fast != null && !preempted) {
+        duplicatesFound = await _checkDuplicates(fast, keepGoing);
+        newSignals += duplicatesFound;
+      }
+
       await _resolveStale();
 
       if (!preempted) {
@@ -227,10 +271,12 @@ class BrainPass {
         if (!await stillIdle()) {
           preempted = true;
         } else if (!outOfTime()) {
-          final judged = await _judge(config, muted, force: force);
+          final judged = await _judge(config, muted,
+              force: force, fast: fast, keepGoing: keepGoing);
           insightsAdded += judged.$1;
           approvalsAdded += judged.$2;
           usedModel = judged.$3;
+          setAside = judged.$4;
         }
       }
 
@@ -239,7 +285,7 @@ class BrainPass {
 
       await settings.setValue(
           BrainSettings.keyLastPass, clock.now().toIso8601String());
-      if (insightsAdded + approvalsAdded > 0 || preempted) {
+      if (insightsAdded + approvalsAdded + setAside > 0 || preempted) {
         await diagnostics.record(
           code: preempted ? 'THINKING_PREEMPTED' : 'BRAIN_PASS',
           message: preempted
@@ -254,6 +300,8 @@ class BrainPass {
             'insights': insightsAdded,
             'approvals': approvalsAdded,
             'used_model': usedModel,
+            'set_aside': setAside,
+            'duplicates': duplicatesFound,
           },
         );
       }
@@ -276,7 +324,47 @@ class BrainPass {
       usedModel: usedModel,
       preempted: preempted,
       notified: notified,
+      setAside: setAside,
+      duplicatesFound: duplicatesFound,
     );
+  }
+
+  // -------------------------------------------------------- duplicates --
+
+  /// Asks, for each task created since the last check, whether it repeats
+  /// an open one, and records each likely match as a signal for the
+  /// judgement - which can then suggest closing one. Returns how many it
+  /// found.
+  Future<int> _checkDuplicates(
+      FastDecisions fast, Future<bool> Function() keepGoing) async {
+    final now = clock.now();
+    final since = DateTime.tryParse(await settings
+                .getValue(FastDecisions.keyDuplicatesCheckedUntil) ??
+            '') ??
+        now.subtract(const Duration(days: 1));
+    final open = await tasks.list(openOnly: true);
+    final fresh = [
+      for (final t in open)
+        if (t.createdAt.isAfter(since)) t,
+    ]..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    var found = 0;
+    var checkedUntil = since;
+    for (final task in fresh.take(FastDecisions.maxDuplicateChecks)) {
+      if (fast.isDown || !await keepGoing()) break;
+      final match = await fast.duplicateOf(task, open);
+      if (fast.isDown) break;
+      checkedUntil = task.createdAt;
+      if (match != null &&
+          await signals.record(
+              FastDecisions.duplicateSignal(task, match.other, match.p))) {
+        found++;
+      }
+    }
+    if (checkedUntil.isAfter(since)) {
+      await settings.setValue(FastDecisions.keyDuplicatesCheckedUntil,
+          checkedUntil.toIso8601String());
+    }
+    return found;
   }
 
   /// Whether Exa is still free to think. Asked again between steps, so a
@@ -576,21 +664,48 @@ class BrainPass {
 
   // ---------------------------------------------------------- judgement --
 
-  /// Returns (insights added, approvals added, used the model).
-  Future<(int, int, bool)> _judge(
-      BrainSettings config, Map<String, DateTime> muted,
-      {bool force = false}) async {
+  /// Returns (insights added, approvals added, used the model, signals set
+  /// aside by the fast decision model).
+  Future<(int, int, bool, int)> _judge(
+    BrainSettings config,
+    Map<String, DateTime> muted, {
+    bool force = false,
+    FastDecisions? fast,
+    Future<bool> Function()? keepGoing,
+  }) async {
     final fresh = await signals.unconsumed(limit: 30);
-    if (fresh.isEmpty) return (0, 0, false);
+    if (fresh.isEmpty) return (0, 0, false, 0);
     // A muted kind is consumed silently: the user said, by dismissing it
     // again and again, that it is not worth their attention.
     final silenced = [for (final s in fresh) if (muted.containsKey(s.kind)) s];
     await signals.markConsumed([for (final s in silenced) s.key]);
-    final toThink = [
+    var toThink = [
       for (final s in fresh)
         if (!muted.containsKey(s.kind)) s,
     ];
-    if (toThink.isEmpty) return (0, 0, false);
+    if (toThink.isEmpty) return (0, 0, false, 0);
+
+    // The fast decision model, fact by fact: is this worth the judgement
+    // call? What it sets aside is consumed, as a muted kind is - a fact
+    // stays open, and is still shown to the next call as context.
+    var setAside = 0;
+    if (fast != null) {
+      final gated = await fast.gate(toThink, keepGoing: keepGoing);
+      if (gated.dropped.isNotEmpty) {
+        setAside = gated.dropped.length;
+        await signals.markConsumed([for (final s in gated.dropped) s.key]);
+        await diagnostics.record(
+          code: 'SYSTEM_ONE_SET_ASIDE',
+          message: 'The fast decision model set aside $setAside of '
+              '${toThink.length} new thing(s) as not worth raising.',
+          context: {
+            'set_aside': [for (final s in gated.dropped) s.title],
+          },
+        );
+      }
+      toThink = gated.kept;
+      if (toThink.isEmpty) return (0, 0, false, setAside);
+    }
 
     final now = clock.now();
     final today = DateTime(now.year, now.month, now.day);
@@ -695,7 +810,7 @@ class BrainPass {
       final kind = draft.signalKeys.isEmpty
           ? null
           : byKey[draft.signalKeys.first]?.kind;
-      final ok = await insights.add(Insight(
+      final insight = Insight(
         id: _uuid.v4(),
         kind: draft.kind,
         title: draft.title,
@@ -713,8 +828,18 @@ class BrainPass {
         createdAt: now,
         updatedAt: now,
         expiresAt: now.add(const Duration(days: 7)),
-      ));
+      );
+      final ok = await insights.add(insight);
       if (ok) insightsAdded++;
+      // Its guess at the answer, kept to compare with the user's. The
+      // question is asked either way.
+      if (ok &&
+          fast != null &&
+          insight.kind == Insight.kindQuestion &&
+          !fast.isDown &&
+          (keepGoing == null || await keepGoing())) {
+        await fast.guessAnswer(insight);
+      }
     }
     for (final draft in result.proposals) {
       final referenced = [
@@ -741,7 +866,7 @@ class BrainPass {
       if (ok) approvalsAdded++;
     }
     await signals.markConsumed(freshKeys);
-    return (insightsAdded, approvalsAdded, result.usedModel);
+    return (insightsAdded, approvalsAdded, result.usedModel, setAside);
   }
 
   static Map<String, List<String>> _mergeRefs(List<BrainSignal> from) {

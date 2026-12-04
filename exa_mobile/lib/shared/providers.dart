@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../agent/memory/memory_repository.dart';
 import '../agent/orchestrator/agent_intelligence.dart';
 import '../agent/orchestrator/agent_orchestrator.dart';
+import '../agent/orchestrator/fast_router.dart';
 import '../agent/tools/tool_registry.dart';
 import '../data/database/app_database.dart';
 import '../data/repositories/idempotency_repository.dart';
@@ -343,6 +344,12 @@ final Provider<AgentOrchestrator> agentOrchestratorProvider =
       // endpoint they configured.
       audioTranscriber: ref.watch(audioTranscriberProvider),
       intelligence: ref.watch(agentIntelligenceProvider),
+      // Chat turns only: the fast decision model's tool-group pick beside
+      // the main router (does nothing until one is set up in Settings).
+      fastRouter: FastRouter(
+        settings: ref.watch(settingsRepositoryProvider),
+        database: ref.watch(appDatabaseProvider),
+      ),
     ));
 
 // ---------------------------------------------------------------------------

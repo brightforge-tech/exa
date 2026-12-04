@@ -4,6 +4,10 @@ import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
 import '../../agent/brain/brain_settings.dart';
+import '../../agent/brain/fast_decisions.dart';
+import '../../agent/orchestrator/fast_router.dart';
+import '../../data/repositories/system_one_decision_repository.dart';
+import '../../services/ai_client/system_one_client.dart';
 import '../../shared/providers.dart';
 import '../../shared/theme/exa_theme.dart';
 
@@ -19,6 +23,31 @@ final _brainSettingsProvider = FutureProvider.autoDispose<
     );
   },
 );
+
+final _fastDecisionsProvider = FutureProvider.autoDispose<
+    ({
+      String? url,
+      bool hasKey,
+      String mode,
+      bool routing,
+      Map<String, ({int total, int applied})> week,
+      ({int total, int compared, int agreed, int applied}) routes,
+    })>((ref) async {
+  final repo = ref.watch(settingsRepositoryProvider);
+  final key = await repo.getSystemOneApiKey();
+  final log = SystemOneDecisionRepository(ref.watch(appDatabaseProvider));
+  final since = DateTime.now().subtract(const Duration(days: 7));
+  final routes = await log.list(purpose: FastDecisions.purposeRoute, limit: 1000);
+  return (
+    url: await repo.getSystemOneBaseUrl(),
+    hasKey: key != null && key.isNotEmpty,
+    mode: await repo.getValue(FastDecisions.keyMode) ?? FastDecisions.modeObserve,
+    routing: await repo.getValue(FastRouter.keyEnabled) != 'off',
+    week: await log.countsSince(since),
+    routes: FastRouter.summarize(routes.where(
+        (r) => r.createdAt == null || !r.createdAt!.isBefore(since))),
+  );
+});
 
 /// Settings > Proactive Exa: whether Exa thinks on its own, what it plans,
 /// and what it has learned not to bring up.
@@ -37,6 +66,7 @@ class ProactiveSettingsScreen extends ConsumerWidget {
     'day_plan': 'Daily plans',
     'week_plan': 'Weekly plans',
     'watch_setup': 'Suggested watches',
+    'task_duplicate': 'Likely duplicate tasks',
   };
 
   @override
@@ -159,6 +189,8 @@ class ProactiveSettingsScreen extends ConsumerWidget {
                 title: const Text('Open Approvals'),
                 onTap: () => context.go('/settings/pending'),
               ),
+              const Divider(),
+              const _FastDecisionsSection(),
               if (data.muted.isNotEmpty) ...[
                 const Divider(),
                 Padding(
@@ -193,6 +225,240 @@ class ProactiveSettingsScreen extends ConsumerWidget {
           );
         },
       ),
+    );
+  }
+}
+
+/// The fast decision model (System One): where it is, and whether its
+/// decisions may set things aside or are only observed.
+class _FastDecisionsSection extends ConsumerWidget {
+  const _FastDecisionsSection();
+
+  static const _purposeNames = {
+    FastDecisions.purposeNoise: 'connected-system changes checked for noise',
+    FastDecisions.purposeAttention: 'task facts checked for urgency',
+    FastDecisions.purposeDuplicate: 'new tasks checked for duplicates',
+    FastDecisions.purposeQuestion: 'answers guessed (never used)',
+  };
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final theme = Theme.of(context);
+    final async = ref.watch(_fastDecisionsProvider);
+    final repo = ref.read(settingsRepositoryProvider);
+    return async.when(
+      loading: () => const SizedBox.shrink(),
+      error: (error, _) => ListTile(title: Text('Fast decisions: $error')),
+      data: (d) {
+        final configured = d.url != null && d.url!.isNotEmpty;
+        final counts = [
+          for (final e in d.week.entries)
+            if (e.key != FastDecisions.purposeRoute)
+            '${e.value.total} ${_purposeNames[e.key] ?? e.key}'
+                '${e.value.applied > 0 ? ' (${e.value.applied} acted on)' : ''}',
+        ];
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: Text('Fast decisions', style: theme.textTheme.titleSmall),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+              child: Text(
+                'A small decision model (System One - d1 or Kev on your PC, or '
+                'Jev) answers yes/no questions in under a second with how '
+                'sure it is: is a change in a connected system just noise, '
+                'does a task fact need raising today, is a new task one you '
+                'already have, which of its tools a chat request needs. '
+                'Without one, Exa decides as before.',
+                style: theme.textTheme.bodySmall
+                    ?.copyWith(color: ExaColors.textSecondary),
+              ),
+            ),
+            ListTile(
+              title: const Text('Decision model'),
+              subtitle: Text(configured
+                  ? '${d.url}${d.hasKey ? '' : '  ·  no key'}'
+                  : 'Not set up'),
+              trailing: const Icon(Icons.edit_outlined),
+              onTap: () async {
+                final changed = await showDialog<bool>(
+                  context: context,
+                  builder: (_) => _FastDecisionsDialog(
+                      initialUrl: d.url ?? '', hasKey: d.hasKey),
+                );
+                if (changed == true) ref.invalidate(_fastDecisionsProvider);
+              },
+            ),
+            if (configured)
+              SwitchListTile(
+                title: const Text('Let it set things aside'),
+                subtitle: const Text(
+                    'Off: it only flags likely duplicates, and its other '
+                    'decisions are recorded to check against what you do. '
+                    'On: what it judges noise or not urgent is not raised. '
+                    'Overdue work and clashes are always raised.'),
+                value: d.mode == FastDecisions.modeAct,
+                onChanged: (v) async {
+                  await repo.setValue(FastDecisions.keyMode,
+                      v ? FastDecisions.modeAct : FastDecisions.modeObserve);
+                  ref.invalidate(_fastDecisionsProvider);
+                },
+              ),
+            if (configured)
+              SwitchListTile(
+                title: const Text('Help route chat requests'),
+                subtitle: const Text(
+                    'Beside the main model, it picks the group of tools a '
+                    'message needs. When it is sure, it adds a group the main '
+                    'model missed, or steps in if that model fails to answer. '
+                    'It never takes a group away.'),
+                value: d.routing,
+                onChanged: (v) async {
+                  await repo.setValue(FastRouter.keyEnabled, v ? 'on' : 'off');
+                  ref.invalidate(_fastDecisionsProvider);
+                },
+              ),
+            if (configured && d.routes.total > 0)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                child: Text(
+                    'Routing, last 7 days: ${d.routes.total} '
+                    '${d.routes.total == 1 ? 'message' : 'messages'}; '
+                    'agreed with the main model on ${d.routes.agreed} of '
+                    '${d.routes.compared}; changed the tools '
+                    '${d.routes.applied} ${d.routes.applied == 1 ? 'time' : 'times'}.',
+                    style: theme.textTheme.bodySmall
+                        ?.copyWith(color: ExaColors.textSecondary)),
+              ),
+            if (configured && counts.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Text('Last 7 days: ${counts.join('; ')}.',
+                    style: theme.textTheme.bodySmall
+                        ?.copyWith(color: ExaColors.textSecondary)),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _FastDecisionsDialog extends ConsumerStatefulWidget {
+  const _FastDecisionsDialog({required this.initialUrl, required this.hasKey});
+
+  final String initialUrl;
+  final bool hasKey;
+
+  @override
+  ConsumerState<_FastDecisionsDialog> createState() =>
+      _FastDecisionsDialogState();
+}
+
+class _FastDecisionsDialogState extends ConsumerState<_FastDecisionsDialog> {
+  late final _url = TextEditingController(text: widget.initialUrl);
+  final _key = TextEditingController();
+  String? _status;
+  bool _testing = false;
+
+  @override
+  void dispose() {
+    _url.dispose();
+    _key.dispose();
+    super.dispose();
+  }
+
+  /// The key typed now, or the stored one when the field was left empty.
+  Future<String?> _effectiveKey() async {
+    final typed = _key.text.trim();
+    if (typed.isNotEmpty) return typed;
+    return ref.read(settingsRepositoryProvider).getSystemOneApiKey();
+  }
+
+  Future<void> _test() async {
+    final url = _url.text.trim();
+    if (url.isEmpty) return;
+    setState(() {
+      _testing = true;
+      _status = null;
+    });
+    String status;
+    try {
+      final result = await SystemOneClient(
+              baseUrl: url, apiKey: await _effectiveKey())
+          .check();
+      status = 'Working: ${result.model}, '
+          '${result.roundTrip.inMilliseconds} ms';
+    } catch (e) {
+      status = e is SystemOneException ? e.message : '$e';
+    }
+    if (!mounted) return;
+    setState(() {
+      _testing = false;
+      _status = status;
+    });
+  }
+
+  Future<void> _save() async {
+    final repo = ref.read(settingsRepositoryProvider);
+    await repo.setSystemOneBaseUrl(_url.text);
+    if (_key.text.trim().isNotEmpty) {
+      await repo.setSystemOneApiKey(_key.text);
+    }
+    if (_url.text.trim().isEmpty) await repo.setSystemOneApiKey(null);
+    if (mounted) Navigator.of(context).pop(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Decision model'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _url,
+              keyboardType: TextInputType.url,
+              decoration: const InputDecoration(
+                labelText: 'Address',
+                hintText: 'http://192.168.1.20:8008',
+                helperText: 'Empty turns fast decisions off',
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _key,
+              obscureText: true,
+              decoration: InputDecoration(
+                labelText: 'API key',
+                helperText: widget.hasKey
+                    ? 'Saved. Leave empty to keep it.'
+                    : 'From .exa-api-key on the PC running the model',
+              ),
+            ),
+            if (_status != null) ...[
+              const SizedBox(height: 12),
+              Text(_status!),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _testing ? null : _test,
+          child: Text(_testing ? 'Testing…' : 'Test'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _save, child: const Text('Save')),
+      ],
     );
   }
 }

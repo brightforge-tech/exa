@@ -7,7 +7,7 @@ import 'write_coordinator.dart';
 /// app; every agent action that changes state goes through a table here.
 class AppDatabase {
   static const _dbName = 'exa.db';
-  static const _dbVersion = 28;
+  static const _dbVersion = 29;
 
   /// How long a write waits for another isolate's lock before giving up.
   /// The app, the overlay, the WorkManager isolate and the alarm isolates
@@ -173,6 +173,9 @@ class AppDatabase {
         if (oldVersion < 28) {
           await _applyV28(db);
         }
+        if (oldVersion < 29) {
+          await _applyV29(db);
+        }
       },
     );
     // Four isolates open this file and any of them can be killed mid-write.
@@ -229,6 +232,8 @@ class AppDatabase {
       // (foreign key). Their secrets are in secure storage, not here.
       // v28: the proactive layer. Snapshots before watches (foreign key),
       // and watches before the connections above them are wiped.
+      // v29: what the fast decision model decided.
+      'system_one_decisions',
       'api_snapshots',
       'api_watches',
       'approvals',
@@ -511,6 +516,7 @@ class AppDatabase {
     await _applyV26(db);
     await _applyV27(db);
     await _applyV28(db);
+    await _applyV29(db);
 
     await db.execute(
         'CREATE INDEX idx_tasks_status ON tasks(status)');
@@ -1779,6 +1785,34 @@ class AppDatabase {
             .execute('ALTER TABLE tasks ADD COLUMN estimate_minutes INTEGER');
       }
     }
+  }
+
+  /// Schema v29: `system_one_decisions`, one row per question the fast
+  /// decision model (System One: Kev or Jev) answered for the brain.
+  ///
+  /// Kept so its thresholds can be set from this user's own outcomes rather
+  /// than guessed: `subject` is the signal key, task id or insight id the
+  /// decision was about, which joins it to what the user later did with the
+  /// approval or insight that came of it. `applied` says whether the
+  /// decision changed what Exa did, or was only observed.
+  static Future<void> _applyV29(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS system_one_decisions (
+          id TEXT PRIMARY KEY,
+          purpose TEXT NOT NULL,
+          subject TEXT NOT NULL,
+          answer TEXT,
+          probability REAL NOT NULL,
+          applied INTEGER NOT NULL DEFAULT 0,
+          model TEXT,
+          latency_ms REAL,
+          created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_system_one_purpose '
+        'ON system_one_decisions(purpose, created_at)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_system_one_subject '
+        'ON system_one_decisions(subject)');
   }
 
   /// Schema v5: high-risk phone-calendar writes the user must approve

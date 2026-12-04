@@ -10,7 +10,7 @@ worth reading before changing anything — most of them exist because the
 obvious design failed in a specific way.
 
 **Scale:** ~282 Dart files in `lib/`, 91 test files, ~1,330 tests. SQLite
-schema v28. 59 agent tools across 11 domains. 4 workflow skills. 4 AI providers.
+schema v29. 59 agent tools across 11 domains. 4 workflow skills. 4 AI providers.
 
 ---
 
@@ -57,7 +57,7 @@ lib/
 │   └── models/            turn contract, execution report, records, results
 │
 ├── data/                  (36 files) storage
-│   ├── database/          schema + migrations (v28), write coordinator
+│   ├── database/          schema + migrations (v29), write coordinator
 │   ├── models/            row models with toRow/fromRow/toAgentJson
 │   ├── repositories/      all SQL lives here
 │   └── secure_storage.dart  one shared secure-storage configuration
@@ -2020,6 +2020,83 @@ having, once.
   that go straight into chat) and a count of actions waiting.
 - **Planning board**: a banner when a plan for that day is waiting.
 - **Business system detail**: its watches, last check and error.
+
+### Fast decisions (System One)
+
+An optional second model sits between the code that notices and the model
+call that judges: a *System One* model, which reads a state and answers typed
+questions - yes/no, pick one of up to 255, a level on a scale - with a
+probability, in one forward pass and without writing text. Exa uses
+Liquid AI's [d1-3B](https://huggingface.co/LiquidAI/d1-3B-GGUF) (LFM Open
+License; Q4_K_M GGUF in stock `llama-server`, CPU only) on the user's PC,
+started by `tools/system_one/start-d1.ps1`. It replaced
+[Kev-0.8B](https://github.com/jaredpalmer/kev) (Apache-2.0,
+`tools/system_one/start-kev.ps1`, kept as the fallback; both read the same
+key file) after scoring better on the same tests: 7/7 duplicates against
+6/7, noise at 0.75-0.97 against 0.06-0.10 for real changes, and tool-group
+routing 92% against 69%. TypeSafe's hosted Jev speaks the same
+`/v1/systemone` API too, so `SystemOneClient` serves any of them. Set up in Settings > Proactive Exa > Fast
+decisions; without one, the pass runs exactly as before.
+
+`FastDecisions` (`agent/brain/fast_decisions.dart`) asks three things:
+
+| Asked | Of | Effect |
+|---|---|---|
+| Is this change routine noise? | each `watch_change` | set aside at p ≥ 0.55 |
+| Should Exa raise this today? | each `task_stale`, `task_due_soon` | set aside at p < 0.35 |
+| Which open task is this new one? | each task created since the last check | a `task_duplicate` signal at p ≥ 0.6 |
+
+Plus one it only records: its guess at how the user will answer each
+question Exa asks.
+
+**Why it is built this way** - each rule came from measuring Kev-0.8B on
+Exa's own kind of facts, and d1-3B was checked against the same rules
+(d1: about 0.5 s a yes/no, ~2 s a 15-way choice; Kev: about 0.6 s a call; Kev-4B was sharper but
+took ~20 s on the same CPU, and there is no GPU memory to spare beside the
+main model):
+
+- *One fact per call, as a sentence, with what yes and no mean.* With four
+  facts in one JSON state it could not tell which one a question was about:
+  a timestamp-only change and a refund both scored ~0.48. One sentence each,
+  with criteria, and noise scored 0.61-0.82 against 0.13-0.24 for real
+  changes.
+- *No date arithmetic.* Code writes "due in about 30 hours"; Kev's own card
+  puts its date arithmetic at 35%, and nothing here needs d1 to do it either.
+- *What adds acts; what takes away waits.* A likely duplicate only adds a
+  signal the user still sees, so it acts at once. Setting a signal aside saves
+  a call but could hide something, so it only takes effect once the user
+  turns on "Let it set things aside" (`system_one.mode = act`). Until then
+  each decision is recorded in `system_one_decisions` (v29) with its
+  subject - signal key, task id or insight id - so thresholds can be checked
+  against what the user then did, rather than guessed. Overdue work,
+  clashes, overbooked days and failing watches are never asked about at
+  all. Anything set aside is consumed like a muted kind: a fact stays open
+  and is still shown to the next judgement as context.
+- *Questions are never skipped.* Asked to predict the user's answer, it was
+  as sure about a matter of taste ("call or email the customer?", 0.81) as
+  about a question the facts settled. The guess is logged; the question is
+  asked.
+- *Routing helps the main router; it never replaces it.* The main router
+  also writes the turn contract (actions, outputs, exact tools, risk), which
+  a model that returns only probabilities cannot. So `FastRouter`
+  (`agent/orchestrator/fast_router.dart`) asks one question beside it on
+  chat turns - which tool group does this request need most - and, at
+  p ≥ 0.8, *adds* that group when the router left it out, or *stands in*
+  when the router fails (instead of every tool being sent, which overflows
+  a small local model's window). It never removes a group, and it waits at
+  most 1.5 s past the router. Kev picked the right group for 69% of 64
+  labelled requests, d1 for 91% with these exact descriptions; in the app
+  on 2026-12-04 it agreed with the main router on 9 of 10 recorded chat
+  turns. Every pick is recorded as purpose `route` with the router's own
+  answer in the subject, and Settings shows the agreement. Turned off with
+  `system_one.routing = off`.
+- *Down means off.* The first failure in a pass records
+  `SYSTEM_ONE_UNAVAILABLE` and the rest of the pass runs without it; the
+  client times out at 6 s so it cannot eat the background slice.
+- *Outside content cannot act through it.* Watch data may be written by
+  customers and goes into the model's state, but it only returns probabilities:
+  at worst a crafted value gets a change set aside - one more reason that
+  waits for the user's switch.
 
 ---
 

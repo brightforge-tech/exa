@@ -431,7 +431,8 @@ void main() {
     final db = AppDatabase();
     await db.open(overridePath: path);
     final version = await db.db.rawQuery('PRAGMA user_version');
-    expect(version.first.values.first, 28);
+    // v28 and then v29 (the fast decision log) run on top.
+    expect(version.first.values.first, 29);
     final tables = {
       for (final row in await db.db
           .rawQuery("SELECT name FROM sqlite_master WHERE type = 'table'"))

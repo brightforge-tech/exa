@@ -425,6 +425,7 @@ class BrainJudgement {
           '$n tasks are due in the next two days with no time set aside.',
         TaskSignals.kindStale => '$n tasks have not moved in two weeks.',
         TaskSignals.kindConflict => '$n calendar clashes.',
+        'task_duplicate' => '$n new tasks look like ones you already have.',
         _ => '$n updates.',
       };
 

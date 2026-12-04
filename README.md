@@ -41,6 +41,10 @@ phone — WhatsApp, SMS, Signal, Telegram, email, your calendar, your files.
 - **It works while you sleep.** Scheduled jobs prepare your daily briefing,
   sync email, digest chats and follow up on overdue tasks — with a home-screen
   widget to show the result.
+- **It thinks ahead, and asks before it acts.** While the phone is idle, Exa
+  looks over your tasks, calendar and business systems, plans your day and
+  week, and suggests what to do next. Its suggestions wait in an Approvals
+  list until you say yes.
 
 ## What Exa does
 
@@ -56,6 +60,8 @@ phone — WhatsApp, SMS, Signal, Telegram, email, your calendar, your files.
 | **Floating bubble** | Talk to Exa from any app; share the screen with it when you choose to. |
 | **Secure browser** | A built-in browser with a "Send to Exa" button — pages reach Exa only when you share them. |
 | **Business systems** | Connect your ERP, CRM or accounting system through its API - import its OpenAPI spec and Exa can look up, create and send invoices, quotes and orders. Reads run straight away; creating, sending and deleting ask first. Credentials stay in the phone's encrypted storage. |
+| **Proactive Exa** | Thinks while you are not using it: notices overdue and slipping tasks, calendar clashes and overbooked days, and changes in your business systems. Plans each day (and the next one each evening) and the working week inside your working hours. What it wants to do waits in **Settings → Approvals**, with one notification when there is something to look at. |
+| **Fast decisions** *(optional)* | A small decision model on your own PC answers quick yes/no and pick-one questions in about half a second. It filters out routine noise from business-system changes, flags new tasks that duplicate ones you already have, and helps choose the right tools for each chat message. See [tools/system_one](tools/system_one/README.md). |
 | **Workflows** | Ask Exa to remember a procedure ("chase overdue invoices": find them in the ERP, send each one) and run it by name or on a schedule, with a grant for exactly the one action it may take unattended. |
 | **Device control** *(optional)* | Set Exa up as the phone's device owner to let it change settings and drive apps through Android's accessibility service. See [docs/PROVISION_DEVICE.md](exa_mobile/docs/PROVISION_DEVICE.md). |
 

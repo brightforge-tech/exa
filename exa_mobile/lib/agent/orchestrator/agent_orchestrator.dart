@@ -14,6 +14,7 @@ import '../../services/ai_client/openai_compatible_client.dart';
 import '../../services/ai_client/claude_client.dart';
 import '../../services/ai_client/deepseek_client.dart';
 import '../../services/ai_client/local_endpoint_client.dart';
+import '../../services/ai_client/system_one_client.dart';
 import '../../services/files/file_service.dart';
 import '../../services/transcription/audio_transcriber.dart';
 import '../behaviors/behavior_compiler.dart';
@@ -68,6 +69,7 @@ import '../tools/tool_registry.dart';
 import '../tools/tool_view.dart';
 import 'agent_intelligence.dart';
 import 'domain_router.dart';
+import 'fast_router.dart';
 import 'route_cache.dart';
 import 'execution_path.dart';
 import 'turn_frame.dart';
@@ -172,6 +174,7 @@ class AgentOrchestrator {
     required this.settings,
     FileService? fileService,
     DomainRouter? domainRouter,
+    this.fastRouter,
     this.audioTranscriber,
     this.intelligence,
     this.scopeTools = true,
@@ -183,6 +186,12 @@ class AgentOrchestrator {
 
   /// Stage-1 router that picks tool domains and the turn contract.
   final DomainRouter domainRouter;
+
+  /// The fast decision model's tool-group pick, asked beside [domainRouter]
+  /// on chat turns: it can add a group the router missed or stand in when
+  /// the router fails, never remove one. Optional; null or unconfigured
+  /// means routing is exactly the main router's.
+  final FastRouter? fastRouter;
 
   /// The intelligence layer (entity graph, memory, skills, contracts,
   /// verification persistence, replay). Optional: without it the turn runs
@@ -636,6 +645,10 @@ class AgentOrchestrator {
       } else if (cached?.givenUp ?? false) {
         routeSource = 'given_up';
       } else {
+        // Asked at the same time as the main router, so it costs the turn
+        // nothing when it is the faster of the two. Not for isolated runs:
+        // those are routed once and cached.
+        final fastPick = isIsolated ? null : fastRouter?.pick(userText);
         final attempt = await domainRouter.routeWithReply(
           client: activeClient,
           apiKey: effectiveKey,
@@ -648,6 +661,9 @@ class AgentOrchestrator {
           roomToThink: routeKey != null,
         );
         routing = attempt.result;
+        if (fastPick != null) {
+          routing = await _withFastRoute(routing, fastPick);
+        }
         if (routeKey != null) {
           final reply = attempt.reply;
           if (routing != null && routing.structured && reply != null) {
@@ -2888,6 +2904,45 @@ class AgentOrchestrator {
       'text': '[Attached file ${attachment.name}]\n$clipped',
     });
     return budget - clipped.length;
+  }
+
+  /// [routing] with the fast decision model's pick applied, if it arrives
+  /// in time: within [FastRouter.graceAfterRouter] of the main router, or
+  /// the client's whole timeout when the main router failed (there is then
+  /// nothing better to wait for). A pick that arrives later is still
+  /// recorded, so agreement is measured on every turn.
+  Future<DomainRoutingResult?> _withFastRoute(
+      DomainRoutingResult? routing, Future<FastRoute?> fastPick) async {
+    final router = fastRouter!;
+    final routerAnswer = routing;
+    FastRoute? fast;
+    try {
+      fast = await fastPick.timeout(routing == null
+          ? SystemOneClient.defaultTimeout
+          : FastRouter.graceAfterRouter);
+    } on TimeoutException {
+      unawaited(fastPick.then((late) async {
+        if (late != null) {
+          await router.record(
+              routerAnswer: routerAnswer,
+              fast: late,
+              use: FastRouteUse.observed);
+        }
+      }));
+      return routing;
+    }
+    if (fast == null) return routing;
+    final applied = FastRouter.apply(
+      routing: routing,
+      fast: fast,
+      toolsOf: (domain) => {
+        for (final tool in registry.all)
+          if (registry.domainOf(tool.name) == domain) tool.name,
+      },
+    );
+    unawaited(
+        router.record(routerAnswer: routerAnswer, fast: fast, use: applied.use));
+    return applied.routing;
   }
 
   /// Definition of the synthetic `expand_tools` meta-tool, exposed only when
