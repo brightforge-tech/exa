@@ -366,6 +366,28 @@ void main() {
           isEmpty);
     });
 
+    test('a new task is also weighed against one finished this week',
+        () async {
+      await quietPlans();
+      final tasks = TaskRepository(database);
+      final done = await tasks.create(title: 'Book MOT for the van');
+      await tasks.complete(done.id);
+      final fresh = await tasks.create(title: "Get the van's MOT booked");
+      final s = server(choice: 't1', choiceP: 0.9);
+      final result = await BrainPass(
+        database: database,
+        systemOne:
+            SystemOneClient(baseUrl: 'http://pc:8008', httpClient: s.http),
+      ).run();
+
+      expect(result.duplicatesFound, 1);
+      final signal = FastDecisions.duplicateSignal(
+          fresh, (await tasks.getById(done.id))!, 0.9);
+      expect(signal.title, contains('already done'));
+      expect(
+          ((signal.data['existing_task'] as Map)['completed']), isTrue);
+    });
+
     test('with the model down the pass runs exactly as without one',
         () async {
       await quietPlans();

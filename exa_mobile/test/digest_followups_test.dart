@@ -611,21 +611,114 @@ void main() {
       expect(await tasks.list(), hasLength(1));
     });
 
-    test('a task already finished, or nothing waiting, holds nothing',
-        () async {
+    test('nothing waiting holds nothing', () async {
       final stack = await openStack();
-      final tasks = await withOpenTask(stack);
+      await withOpenTask(stack);
 
       // Nothing waiting: nothing to say who this is from.
       final first = await create(stack, reminder);
       expect(first['possible_duplicate'], isNull);
+      expect(first['id'], isA<String>());
+    });
 
-      for (final task in await tasks.list()) {
-        await tasks.complete(task.id);
-      }
-      await seedMessage(stack.database, 'KnowBe4', 'Training assigned.');
-      final second = await create(stack, reminder);
-      expect(second['possible_duplicate'], isNull);
+    test('a task finished this week is not made again', () async {
+      final stack = await openStack();
+      final tasks = TaskRepository(stack.database);
+      final done = await tasks.create(
+        title: 'Complete assigned training from KnowBe4',
+        createdBy: 'agent',
+      );
+      await tasks.complete(done.id);
+
+      final again = await create(stack, reminder);
+
+      expect(again['already_done'], isTrue);
+      expect(again['already_exists'], isTrue);
+      expect(again['created'], isFalse);
+      expect(again['id'], done.id);
+      expect(again['note'], contains('not_a_duplicate'));
+      expect(await tasks.list(), hasLength(1));
+      expect(
+          ExecutionReportBuilder.summarize(
+            toolName: 'create_task',
+            arguments: reminder,
+            rawResult: again,
+          ),
+          'Already done, not added again: ${reminder['title']}');
+
+      // Asked for again, plainly: the model can still have it.
+      final redo = await create(stack, {...reminder, 'not_a_duplicate': true});
+      expect(redo['already_done'], isNull);
+      expect(await tasks.list(openOnly: true), hasLength(1));
+    });
+
+    test('a reworded copy of a finished task from the same sender is held',
+        () async {
+      // The 2026-12-04 case: the question was answered and ticked off, the
+      // thread went on, and the digest wrote it up again in other words.
+      final stack = await openStack();
+      final tasks = TaskRepository(stack.database);
+      final done = await tasks.create(
+        title: 'Answer Courtenay: should the workflow stop on SQL execution '
+            'when there is nothing to post?',
+        description: 'Teams, 4 Dec 2026 13:14 - Courtenay mentioned you.',
+        createdBy: 'agent',
+      );
+      await tasks.complete(done.id);
+      await seedMessage(stack.database, 'Courtenay',
+          'Re-upload to 10725 ran successfully.');
+
+      final held = await create(stack, {
+        'title': "Answer Courtenay's question about SQL execution behavior",
+        'description': 'Teams group chat, today 13:14: Courtenay asked '
+            'whether it would stop on the SQL execution.',
+      });
+
+      expect(held['possible_duplicate'], isTrue);
+      final similar = held['similar_open_tasks'] as List;
+      expect((similar.single as Map)['id'], done.id);
+      expect((similar.single as Map)['status'], 'Completed');
+      expect(
+          ExecutionReportBuilder.summarize(
+            toolName: 'create_task',
+            arguments: const {},
+            rawResult: held,
+          ),
+          contains('finished task'));
+      expect(await tasks.list(), hasLength(1));
+    });
+
+    test('a recurring task, or one finished long ago, does not count',
+        () async {
+      final stack = await openStack();
+      final tasks = TaskRepository(stack.database);
+      // Marked done in the table directly: completing it through the
+      // repository would open next month's occurrence, which is a match of
+      // its own.
+      Future<void> finish(String id, DateTime at) => stack.database.db.update(
+            'tasks',
+            {'status': 'Completed', 'completed_at': at.toIso8601String()},
+            where: 'id = ?',
+            whereArgs: [id],
+          );
+      final rent = await tasks.create(
+        title: 'Pay rent',
+        dueAt: DateTime.now().subtract(const Duration(days: 2)),
+        recurrenceRule: 'monthly',
+        createdBy: 'agent',
+      );
+      await finish(rent.id, DateTime.now());
+      final old = await tasks.create(title: 'Renew the domain');
+      await finish(
+          old.id,
+          DateTime.now().subtract(
+              DuplicateGuard.completedLookback + const Duration(days: 1)));
+
+      final paid = await create(stack, {'title': 'Pay rent'});
+      final renew = await create(stack, {'title': 'Renew the domain'});
+
+      expect(paid['already_exists'], isNull);
+      expect(renew['already_exists'], isNull);
     });
 
     test('someone in the chat is never held', () async {

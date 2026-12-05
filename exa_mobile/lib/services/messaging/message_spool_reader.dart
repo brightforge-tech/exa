@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../data/models/chat_title.dart';
 import '../../data/models/inbound_media.dart';
 import '../../data/models/inbound_message.dart';
 import '../../data/repositories/inbound_media_repository.dart';
@@ -379,10 +380,26 @@ class MessageSpoolReader {
   }) {
     final channel = entry['channel'] as String?;
     final body = (entry['body'] as String?)?.trim();
-    final conversationId = entry['conversation_id'] as String?;
-    if (channel == null || conversationId == null || conversationId.isEmpty) {
+    final rawConversationId = entry['conversation_id'] as String?;
+    if (channel == null ||
+        rawConversationId == null ||
+        rawConversationId.isEmpty) {
       return null;
     }
+    final sender = (entry['sender'] as String?)?.trim();
+    final isGroup = entry['is_group'] == true;
+    // The listener already cleans the title; this covers lines it spooled
+    // before it did, and keeps a stray count from splitting a chat again.
+    // The key is re-derived from the cleaned name, never cleaned on its own,
+    // so the two cannot drift apart.
+    final rawTitle = entry['conversation_title'] as String?;
+    final title = rawTitle == null
+        ? null
+        : ChatTitle.clean(rawTitle, isGroup: isGroup, senders: [sender]);
+    final conversationId = title != null &&
+            ChatTitle.keyFor(rawTitle!.trim()) == rawConversationId
+        ? ChatTitle.keyFor(title)
+        : rawConversationId;
     // A channel this build does not know about cannot be rendered or replied
     // to, so storing it would only produce rows nothing can act on.
     if (!MessageChannels.isKnown(channel)) return null;
@@ -403,7 +420,6 @@ class MessageSpoolReader {
     final sentAt = sentAtMillis is int && sentAtMillis > 0
         ? DateTime.fromMillisecondsSinceEpoch(sentAtMillis)
         : null;
-    final sender = (entry['sender'] as String?)?.trim();
     final now = DateTime.now();
 
     final note = media.isEmpty && unreadable == 0
@@ -414,8 +430,8 @@ class MessageSpoolReader {
       id: _uuid.v4(),
       channel: channel,
       conversationId: conversationId,
-      conversationTitle: entry['conversation_title'] as String?,
-      isGroup: entry['is_group'] == true,
+      conversationTitle: title,
+      isGroup: isGroup,
       sender: sender == null || sender.isEmpty ? null : sender,
       body: effectiveBody,
       // The note, not a body preview: for a media-only message this *is*

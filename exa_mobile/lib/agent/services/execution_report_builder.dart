@@ -187,6 +187,13 @@ class ExecutionReportBuilder {
   }) {
     final map = rawResult is Map ? rawResult.cast<String, Object?>() : null;
 
+    if (map?['already_done'] == true) {
+      final title = map?['title'] ?? arguments['title'];
+      return title is String
+          ? 'Already done, not added again: $title'
+          : 'Already done, not added again';
+    }
+
     if (map?['already_exists'] == true) {
       final title = map?['title'] ?? arguments['title'];
       return title is String
@@ -199,9 +206,10 @@ class ExecutionReportBuilder {
       final first = similar is List && similar.isNotEmpty ? similar.first : null;
       final existing = first is Map ? first['title'] : null;
       final title = map?['title'] ?? arguments['title'];
+      final done = first is Map && first['status'] == 'Completed';
       return existing is String
-          ? 'Held back, not added: "$title" may be the open task '
-              '"$existing" again'
+          ? 'Held back, not added: "$title" may be the '
+              '${done ? 'finished' : 'open'} task "$existing" again'
           : 'Held back, not added: "$title" may already be on the list';
     }
 

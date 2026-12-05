@@ -1,13 +1,14 @@
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
+import 'split_chat_merge.dart';
 import 'write_coordinator.dart';
 
 /// Local-first SQLite storage. This is the single source of truth for the
 /// app; every agent action that changes state goes through a table here.
 class AppDatabase {
   static const _dbName = 'exa.db';
-  static const _dbVersion = 29;
+  static const _dbVersion = 30;
 
   /// How long a write waits for another isolate's lock before giving up.
   /// The app, the overlay, the WorkManager isolate and the alarm isolates
@@ -175,6 +176,9 @@ class AppDatabase {
         }
         if (oldVersion < 29) {
           await _applyV29(db);
+        }
+        if (oldVersion < 30) {
+          await _applyV30(db);
         }
       },
     );
@@ -517,6 +521,7 @@ class AppDatabase {
     await _applyV27(db);
     await _applyV28(db);
     await _applyV29(db);
+    await _applyV30(db);
 
     await db.execute(
         'CREATE INDEX idx_tasks_status ON tasks(status)');
@@ -1813,6 +1818,14 @@ class AppDatabase {
         'ON system_one_decisions(purpose, created_at)');
     await db.execute('CREATE INDEX IF NOT EXISTS idx_system_one_subject '
         'ON system_one_decisions(subject)');
+  }
+
+  /// Schema v30: no new tables. Captured chats that were keyed by a busy
+  /// group's notification title (its unread count and latest sender) are
+  /// merged back into one chat each, and the copies of messages that split
+  /// made are dropped - see [SplitChatMerge].
+  static Future<void> _applyV30(Database db) async {
+    await SplitChatMerge.run(db);
   }
 
   /// Schema v5: high-risk phone-calendar writes the user must approve

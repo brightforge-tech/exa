@@ -266,7 +266,7 @@ class ExaNotificationListener : NotificationListenerService() {
         if (flags and Notification.FLAG_ONGOING_EVENT != 0) return
 
         val extras = notification.extras
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+        val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: return
@@ -275,6 +275,10 @@ class ExaNotificationListener : NotificationListenerService() {
             Notification.EXTRA_IS_GROUP_CONVERSATION,
             false,
         )
+        val entries = messageEntries(extras)
+        // The title minus the unread count and the latest sender, which
+        // change with every message - see [ChatTitle].
+        val title = ChatTitle.clean(rawTitle, isGroup, entries.map { it.sender })
 
         // The chat's display name is the conversation key, normalized.
         //
@@ -288,7 +292,6 @@ class ExaNotificationListener : NotificationListenerService() {
         val conversationId = title.lowercase()
 
         val replyable = rememberReply(channel, conversationId, sbn)
-        val entries = messageEntries(extras)
 
         if (entries.isEmpty()) {
             // No MessagingStyle: fall back to the flat text, which is what
@@ -459,9 +462,14 @@ class ExaNotificationListener : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
         if (!ChatPackages.shouldCapture(this, sbn.packageName)) return
         val channel = ChatPackages.channelFor(sbn.packageName) ?: return
-        val title = sbn.notification.extras
-            .getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim()
+        val extras = sbn.notification.extras
+        val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim()
             ?: return
+        val title = ChatTitle.clean(
+            rawTitle,
+            extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false),
+            messageEntries(extras).map { it.sender },
+        )
         // The reply action died with the notification. Dropping it here is
         // what makes `can_reply` mean "right now" rather than "at some point".
         ReplyRegistry.forget(channel, title.lowercase())

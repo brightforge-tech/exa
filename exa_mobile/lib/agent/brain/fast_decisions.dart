@@ -401,11 +401,19 @@ class FastDecisions {
         key: '$kindDuplicate:${task.id}',
         source: sourceSystemOne,
         kind: kindDuplicate,
-        title: '"${task.title}" looks like the same work as "${other.title}".',
+        title: other.status == 'Completed'
+            ? '"${task.title}" looks like "${other.title}", which is '
+                'already done.'
+            : '"${task.title}" looks like the same work as '
+                '"${other.title}".',
         refs: {'task': [task.id, other.id]},
         data: {
           'new_task': {'id': task.id, 'title': task.title},
-          'existing_task': {'id': other.id, 'title': other.title},
+          'existing_task': {
+            'id': other.id,
+            'title': other.title,
+            if (other.status == 'Completed') 'completed': true,
+          },
           'match_probability': double.parse(p.toStringAsFixed(2)),
         },
         persistent: false,

@@ -35,6 +35,12 @@ class DuplicateGuard {
   /// treated as separate occurrences ("Pay rent", October and November).
   static const dueTolerance = Duration(hours: 24);
 
+  /// How far back a completed task still counts as the user already
+  /// having it. A thread keeps talking about a request after it is done -
+  /// the follow-up, the thanks, the notification re-posted with the
+  /// original - and each mention used to make the finished task anew.
+  static const completedLookback = Duration(days: 7);
+
   static bool sameTask({
     required String title,
     DateTime? dueAt,

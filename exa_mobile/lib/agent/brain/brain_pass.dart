@@ -28,6 +28,7 @@ import '../../services/api/api_connector.dart';
 import '../../services/api/api_watch_runner.dart';
 import '../../services/notifications/notification_service.dart';
 import '../orchestrator/agent_orchestrator.dart';
+import '../services/duplicate_guard.dart';
 import 'brain_judgement.dart';
 import 'brain_settings.dart';
 import 'day_planner.dart';
@@ -347,11 +348,19 @@ class BrainPass {
       for (final t in open)
         if (t.createdAt.isAfter(since)) t,
     ]..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    // A new task can repeat one the user already finished: that is the
+    // duplicate they notice most, because the work is done.
+    final finished = [
+      for (final t in await tasks.list(
+          completedSince: now.subtract(DuplicateGuard.completedLookback)))
+        if (t.recurrenceRule == null) t,
+    ];
+    final candidates = [...open, ...finished];
     var found = 0;
     var checkedUntil = since;
     for (final task in fresh.take(FastDecisions.maxDuplicateChecks)) {
       if (fast.isDown || !await keepGoing()) break;
-      final match = await fast.duplicateOf(task, open);
+      final match = await fast.duplicateOf(task, candidates);
       if (fast.isDown) break;
       checkedUntil = task.createdAt;
       if (match != null &&

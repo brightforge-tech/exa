@@ -1767,6 +1767,28 @@ be about, and the model that read the message is asked:
 Tasks only. Reminders and events are pinned to a minute, and that
 coincidence already does this work.
 
+**Finished is not gone.** Both checks above also look at tasks completed in
+the last week (`DuplicateGuard.completedLookback`), recurring ones excepted
+(their next occurrence is open). A thread keeps talking about a request after
+it is done, and each mention used to make the finished task again. A match
+returns `already_done` (with `already_exists`, so it is never counted as
+created); the model can still create it with `not_a_duplicate` when the
+message plainly asks for it again. The brain's duplicate check weighs new
+tasks against the same finished ones.
+
+**Messages seen again.** All of this is downstream of a message being new.
+A chat's key is its notification title, and a busy group's title is not its
+name: WhatsApp posts "Group (35 messages): Sender", Teams "Group: Sender".
+Used raw, every message made a new chat, and the shade's last few messages
+were stored again in it as unread (the content hash includes the chat). On
+2026-12-04 one group became eight chats of the same seven messages in nine
+minutes, and the digest re-filed work the user had finished. `ChatTitle`
+(Dart, and `ChatTitle.kt` in the listener, which must agree because replies
+are cached under the listener's key) drops the count and a trailing ": Name"
+when Name is one of the notification's senders. Schema v30
+(`SplitChatMerge`) folded the chats split before that back together, keeping
+the oldest copy of each message and its digested mark.
+
 ### Muting
 
 `mute_notifications` on the job keeps a run off the notification shade.

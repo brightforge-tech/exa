@@ -815,7 +815,7 @@ void main() {
       expect(await tasks.list(), hasLength(1));
     });
 
-    test('but not once that task is done, and never for someone in the chat',
+    test('nor one finished this week, and never for someone in the chat',
         () async {
       final stack = await openStack(idle());
       final tasks = TaskRepository(stack.database);
@@ -829,11 +829,12 @@ void main() {
       for (final task in await tasks.list()) {
         await tasks.complete(task.id);
       }
+      // Done is not gone: the same message seen again must not undo it.
       final result = await stack.registry.execute(
           'create_task', {'title': 'Send Amy the report'},
           capabilities: unattended);
-      expect((result.data as Map)['already_exists'], isNull);
-      expect(await tasks.list(openOnly: true), hasLength(1));
+      expect((result.data as Map)['already_done'], isTrue);
+      expect(await tasks.list(openOnly: true), isEmpty);
     });
 
     test('an event at the same moment', () async {

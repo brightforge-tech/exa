@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
+
 import '../../data/database/app_database.dart';
 import '../../data/models/agent_datetime_label.dart';
 import '../../data/models/day_plan_entry.dart';
@@ -4053,6 +4055,25 @@ class ToolRegistry {
         'something new (a changed time, more detail), update this one.',
   });
 
+  /// What an unattended `create_task` returns when the user finished the
+  /// same task recently. Nothing is created; the model may still create it
+  /// with `not_a_duplicate` when the message plainly asks for it again.
+  static ToolResult _alreadyDone(Map<String, Object?> finished) =>
+      ToolResult.ok({
+        ...finished,
+        'created': false,
+        // Counted like any record the user already has: never reported,
+        // counted or stamped as created.
+        'already_exists': true,
+        'already_done': true,
+        'note':
+            'The user already completed this task, so no new one was '
+            'created. A message about it seen again is not new work: do '
+            'not create it again under another name. Only if the message '
+            'clearly asks for it to be done again, call create_task again '
+            'with not_a_duplicate set to true.',
+      });
+
   /// What an unattended `create_task` returns the first time, when whoever
   /// the task came from already has an open task it could be about (see
   /// [DuplicateGuard.related]). Nothing is created. A success all the same,
@@ -4067,14 +4088,16 @@ class ToolRegistry {
     'possible_duplicate': true,
     'title': title,
     'from': sender,
+    // Named for what it held first; a completed task can be among them now.
     'similar_open_tasks': [for (final task in related) task.toAgentJson()],
     'note':
         'Nothing was created yet. The user already has '
-        '${related.length == 1 ? 'this open task' : 'these open tasks'} '
-        'from $sender. If the message is about the same thing as one of '
-        'them - a reminder, a follow-up, the same request again - do '
-        'not create another: update that task if the message adds '
-        'something new, and tell the user it is already on their list. '
+        '${related.length == 1 ? 'this task' : 'these tasks'} '
+        'from $sender (a status of Completed means they finished it). '
+        'If the message is about the same thing as one of them - a '
+        'reminder, a follow-up, the same request again - do not create '
+        'another: update an open one if the message adds something new, '
+        'and tell the user it is already on their list or already done. '
         'If it is different work, call create_task again with the same '
         'details and not_a_duplicate set to true.',
   });
@@ -4226,6 +4249,30 @@ class ToolRegistry {
               return _alreadyExists(task.toAgentJson(), 'task');
             }
           }
+          // Finished is not gone. A message seen again - a follow-up in
+          // the thread, a re-posted notification - otherwise turns a task
+          // the user completed this morning back into a new one. Recurring
+          // tasks are left out: their next occurrence is already open.
+          final finished = [
+            for (final task in await tasks.list(
+              completedSince: clock.now().subtract(
+                DuplicateGuard.completedLookback,
+              ),
+            ))
+              if (task.recurrenceRule == null) task,
+          ];
+          if (input['not_a_duplicate'] != true) {
+            for (final task in finished) {
+              if (DuplicateGuard.sameTask(
+                title: title,
+                dueAt: dueAt,
+                existingTitle: task.title,
+                existingDueAt: task.dueAt,
+              )) {
+                return _alreadyDone(task.toAgentJson());
+              }
+            }
+          }
           // Reworded is not the same as new. Held once, for the model
           // that read the message to say which this is.
           if (input['not_a_duplicate'] != true) {
@@ -4233,7 +4280,7 @@ class ToolRegistry {
               title: title,
               description: input['description'] as String?,
               dueAt: dueAt,
-              open: open,
+              open: [...open, ...finished],
             );
             if (related != null) {
               return _heldForSender(
