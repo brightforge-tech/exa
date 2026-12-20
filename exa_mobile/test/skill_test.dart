@@ -470,4 +470,23 @@ void main() {
       expect(SkillExecutor.evaluateCondition('read.missing', scope), isFalse);
     });
   });
+
+  // Seen on the phone: the overdue skill matched this word for word and
+  // looked up only the overdue tasks.
+  test('fixed steps run only when they answer the whole request', () async {
+    final overdue = (await skills.getLatestByName('follow_up_overdue_tasks'))!;
+    for (final said in [
+      ...overdue.triggerExamples,
+      'Show me my overdue tasks',
+      'Hey Exa, what am I overdue on?',
+    ]) {
+      expect(SkillMatcher.coversRequest(overdue, said), isTrue, reason: said);
+    }
+    for (final said in [
+      'What tasks do I have this week? And include the overdue ones',
+      'What tasks are overdue, and what is due tomorrow?',
+    ]) {
+      expect(SkillMatcher.coversRequest(overdue, said), isFalse, reason: said);
+    }
+  });
 }

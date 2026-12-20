@@ -16,6 +16,7 @@ import '../../agent/security/write_scope.dart';
 import '../../agent/tools/tool_failure.dart';
 import '../../agent/behaviors/trigger_firing_ledger.dart';
 import '../service_circuit_breaker.dart';
+import '../../data/repositories/agent_activity_repository.dart';
 import '../../data/database/app_database.dart';
 import '../../data/models/agent_behavior.dart';
 import '../../data/models/browser_context_item.dart';
@@ -46,6 +47,7 @@ import '../messaging/message_ingest_service.dart';
 import '../notifications/notification_service.dart';
 import '../transcription/audio_transcriber.dart';
 import '../voice/follow_ups.dart';
+import '../ai_client/model_calls.dart';
 
 /// Executes scheduled jobs. Runs both in the foreground ("Run now") and in
 /// the WorkManager background isolate (periodic tick).
@@ -172,11 +174,13 @@ class JobRunner {
     Duration? budget,
   }) async {
     final startedAt = DateTime.now();
+    ModelCalls.adaptive = await settings.isAdaptiveThinkingEnabled();
     await _closeOutInterruptedRuns();
     final due = await jobs.listDue();
     var executed = 0;
     for (var i = 0; i < due.length; i++) {
       final job = due[i];
+      if (await _yieldsToConversation(job)) continue;
       Duration? timeLimit;
       if (budget != null) {
         timeLimit = budget - DateTime.now().difference(startedAt);
@@ -198,6 +202,36 @@ class JobRunner {
       if (!outcome.wasSkipped) executed++;
     }
     return executed;
+  }
+
+  /// How long a due job may wait for the user's conversation with Exa to
+  /// end before it runs anyway.
+  static const conversationGrace = Duration(minutes: 15);
+
+  /// True when [job] should wait because the user is talking to Exa right
+  /// now (chat, overlay or a voice session hold an interactive claim, in
+  /// any isolate). Background runs share the one AI server with the live
+  /// request - a digest started while the user talks makes their answer
+  /// queue behind it. The job stays due and is picked up by the next
+  /// wake-up; one already [conversationGrace] late runs regardless.
+  Future<bool> _yieldsToConversation(ScheduledJob job) async {
+    final dueAt = job.nextRunAt;
+    if (dueAt != null &&
+        DateTime.now().difference(dueAt) > conversationGrace) {
+      return false;
+    }
+    final claims = await AgentActivityRepository(_db).liveClaims();
+    final talking =
+        claims.any((c) => c.surface == ActivitySurface.interactive);
+    if (!talking) return false;
+    await diagnostics.record(
+      code: 'JOB_DEFERRED_CONVERSATION',
+      message: "'${job.name}' waits for the next wake-up: you were talking "
+          'to Exa, and the answer would have queued behind it on the AI '
+          'server.',
+      context: {'job_id': job.id},
+    );
+    return true;
   }
 
   /// A run killed with its isolate can only be resumed while its occurrence
@@ -980,7 +1014,7 @@ class JobRunner {
           'total; do NOT try to read them all at once - the rest are '
           'handled on the next run.',
           title: 'Email digest',
-          reasoningEffort: ReasoningEffort.low,
+          reasoningEffort: ModelCall.digest.effort,
           notificationId: 90004,
         );
         if (summary == null) {
@@ -1057,7 +1091,7 @@ class JobRunner {
       'note has no transcript, say so - never invent what a photo showed '
       'or a voice note said.',
       title: 'Chat digest',
-      reasoningEffort: ReasoningEffort.low,
+      reasoningEffort: ModelCall.digest.effort,
       notificationId: 90005,
     );
     if (summary == null) {
@@ -1196,7 +1230,9 @@ class JobRunner {
     final ai = await _selectJobAi();
     if (ai == null) return null;
     try {
-      final response = await ai.client.createMessage(
+      final response = await ModelCalls.run(
+          ModelCall.jobReport,
+          () => ai.client.createMessage(
         apiKey: ai.apiKey,
         model: ai.model,
         system: 'You write one very short status update from a personal '
@@ -1212,7 +1248,7 @@ class JobRunner {
           },
         ],
         maxTokens: 512 + OpenAiCompatibleClient.headroomOf(ai.client),
-      );
+      ));
       final text = response.text.trim();
       if (text.isEmpty) return null;
 
@@ -1446,7 +1482,9 @@ class JobRunner {
               .join('\n');
 
       final behaviorBlock = rules.render();
-      final response = await ai.client.createMessage(
+      final response = await ModelCalls.run(
+          ModelCall.briefing,
+          () => ai.client.createMessage(
         apiKey: ai.apiKey,
         model: ai.model,
         system: 'You write very short morning briefings for a personal '
@@ -1466,7 +1504,7 @@ class JobRunner {
           },
         ],
         maxTokens: 1024 + OpenAiCompatibleClient.headroomOf(ai.client),
-      );
+      ));
       final text = response.text.trim();
       if (text.isEmpty) return null;
 

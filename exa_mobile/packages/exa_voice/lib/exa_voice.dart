@@ -35,6 +35,38 @@ class VoiceLaunch {
   }
 }
 
+/// One update from the on-device recogniser: the words of [segment] so
+/// far, or its [isFinal] text once the speaker paused. [error] means the
+/// recogniser could not start for this session.
+class AsrEvent {
+  const AsrEvent({
+    required this.session,
+    this.segment = 0,
+    this.text = '',
+    this.isFinal = false,
+    this.error = false,
+  });
+
+  final int session;
+  final int segment;
+  final String text;
+  final bool isFinal;
+  final bool error;
+
+  static AsrEvent? fromMap(Object? raw) {
+    if (raw is! Map) return null;
+    final session = raw['session'];
+    if (session is! int) return null;
+    return AsrEvent(
+      session: session,
+      segment: raw['segment'] as int? ?? 0,
+      text: raw['text'] as String? ?? '',
+      isFinal: raw['final'] == true,
+      error: raw['error'] == true,
+    );
+  }
+}
+
 /// Where the assistant role and the wake word stand.
 class VoiceStatus {
   const VoiceStatus(this._raw);
@@ -119,6 +151,43 @@ class ExaVoice {
 
   Future<bool> isLocked() async => await _call<bool>('isLocked') ?? false;
 
+  Future<bool> hasLocalRecognizer() async =>
+      await _call<bool>('hasLocalRecognizer') ?? false;
+
+  /// Whether the bundled streaming recogniser can take the microphone.
+  Future<bool> hasNativeAsr() async =>
+      await _call<bool>('hasNativeAsr') ?? false;
+
+  /// Read the switch, or change it for the next native conversation.
+  Future<bool?> localPlaceNames({bool? enabled}) =>
+      _call<bool>('localPlaceNames', {'enabled': enabled});
+
+  /// Takes the microphone for a conversation, or joins the one "Hey Exa"
+  /// already started. Returns the session id, or 0 when unavailable. Renew
+  /// it within a minute or it is released.
+  Future<int> beginListening() async =>
+      await _call<int>('beginListening') ?? 0;
+
+  /// Practice must never join an existing conversation.
+  Future<int> beginPractice() async => await _call<int>('beginPractice') ?? 0;
+
+  Future<void> renewListening(int session) =>
+      _call<void>('renewListening', {'session': session});
+
+  Future<void> endListening(int session) =>
+      _call<void>('endListening', {'session': session});
+
+  static const _asr = EventChannel('com.brightforge.exa/asr');
+  static Stream<AsrEvent>? _transcripts;
+
+  /// What the on-device recogniser hears, for every session.
+  Stream<AsrEvent> get transcripts => _transcripts ??= _asr
+      .receiveBroadcastStream()
+      .map(AsrEvent.fromMap)
+      .where((e) => e != null)
+      .cast<AsrEvent>()
+      .asBroadcastStream();
+
   Future<void> finishSession() => _call<void>('finishSession');
 
   Future<bool> openSession({
@@ -175,6 +244,15 @@ class ExaVoice {
     return raw == null ? VoiceStatus.unavailable : VoiceStatus(raw);
   }
 
+  /// Records the user saying the wake phrase once and returns how the wake
+  /// model heard it. [keywords] are the lines to check the take against
+  /// (the stored ones when null). The wake listener pauses meanwhile.
+  Future<WakeTake> learnWakeWord({String? keywords}) async {
+    final raw = await _call<Map<Object?, Object?>>(
+        'learnWakeWord', {'keywords': keywords});
+    return WakeTake(raw ?? const {'error': 'Not available on this device.'});
+  }
+
   Future<VoiceStatus> setWakeWordEnabled(bool enabled) async {
     final raw = await _call<Map<Object?, Object?>>(
         'setWakeWordEnabled', {'enabled': enabled});
@@ -188,4 +266,26 @@ class ExaVoice {
   Future<void> openFullScreenSettings() =>
       _call<void>('openFullScreenSettings');
   Future<void> openOverlaySettings() => _call<void>('openOverlaySettings');
+}
+
+/// One take of the wake phrase, as the wake model heard it.
+class WakeTake {
+  WakeTake(this._raw);
+
+  final Map<Object?, Object?> _raw;
+
+  /// The word pieces heard, as a spotter keyword line; empty when nothing
+  /// usable was heard.
+  String get tokens => _raw['tokens'] as String? ?? '';
+
+  /// Loudest sample, 0 to 1.
+  double get peak => (_raw['peak'] as num?)?.toDouble() ?? 0;
+
+  /// The keyword the current setup fired on for this take, empty if none.
+  String get matched => _raw['matched'] as String? ?? '';
+
+  String? get error => _raw['error'] as String?;
+
+  /// It would have woken Exa as things stand.
+  bool get woke => matched.startsWith('WAKE');
 }

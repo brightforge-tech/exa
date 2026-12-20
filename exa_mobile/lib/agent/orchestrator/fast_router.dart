@@ -13,6 +13,8 @@ class FastRoute {
   const FastRoute({
     required this.choice,
     required this.probability,
+    this.needsTools,
+    this.careful,
     this.model,
     this.latencyMs,
   });
@@ -20,10 +22,68 @@ class FastRoute {
   /// A [ToolDomains.selectable] key, or [FastRouter.none].
   final String choice;
   final double probability;
+
+  /// Probability the message needs a tool at all; null when not asked.
+  final double? needsTools;
+
+  /// Probability the request needs careful, multi-step reasoning.
+  final double? careful;
   final String? model;
   final double? latencyMs;
 
   bool get confident => probability >= FastRouter.confidentAt;
+
+  /// Worth full thinking even in everyday tool areas.
+  bool get needsCare => careful != null && careful! >= FastRouter.carefulAt;
+}
+
+/// What the fast model said about a turn, as the turn's model calls use it
+/// (see `ModelCalls.toolStep`).
+class TurnHints {
+  const TurnHints({this.smallTalk = false, this.careful = false});
+
+  static const none = TurnHints();
+
+  /// Answer without deliberation: plain conversation, and not a short
+  /// reply to something the assistant just asked (a "yes" to a question is
+  /// an approval, never small talk).
+  final bool smallTalk;
+
+  /// Think fully whatever the tool areas.
+  final bool careful;
+
+  /// The hints from [speed] (see [FastRouter.pickSpeed]), with the tool
+  /// group [route] when it has arrived, given what the assistant last said.
+  ///
+  /// Small talk: the fast model is all but sure no tool is needed, or sure
+  /// enough and its group pick says "none" with confidence too.
+  static TurnHints from(FastRoute? speed,
+      {FastRoute? route, required String? lastAssistant, String? message}) {
+    if (speed == null) return none;
+    // After a question, a short reply ("yes", "no thanks", "sure, do it")
+    // answers it. A full sentence of thanks after "How can I help?" does
+    // not, and holding it to the full pipeline costs a router call.
+    final asked = (lastAssistant ?? '').trimRight().endsWith('?') &&
+        (message == null || _wordCount(message) <= shortReplyWords);
+    final quiet = speed.needsTools;
+    final smallTalk = !asked &&
+        quiet != null &&
+        (quiet <= FastRouter.smallTalkSureAt ||
+            (quiet <= FastRouter.smallTalkAt &&
+                route != null &&
+                route.choice == FastRouter.none &&
+                route.confident));
+    return TurnHints(smallTalk: smallTalk, careful: speed.needsCare);
+  }
+
+  /// Replies this short, after a question, are taken as its answer.
+  static const shortReplyWords = 4;
+
+  static int _wordCount(String text) => text
+      .trim()
+      .split(RegExp(r'\s+'))
+      .where((w) => w.replaceAll(RegExp(r'[^A-Za-z0-9]'), '').isNotEmpty)
+      .length;
 }
 
 /// What a [FastRoute] did to the turn.
@@ -83,9 +143,72 @@ class FastRouter {
   /// How sure the pick must be to change the turn.
   static const confidentAt = 0.8;
 
+  /// How long a turn waits for the fast pick before going on with the
+  /// main router alone. Measured at 0.5-2 s from the phone.
+  static const smallTalkWait = Duration(seconds: 3);
+
+  /// How long after the main router has answered a turn still waits for the
+  /// fast model's "tools" answer before going on without it.
+  ///
+  /// The router used to be held back up to 1.5 s for that answer, so that a
+  /// router small talk then cancelled could not occupy the main AI ahead of
+  /// the small-talk reply. Since 2026-12-19 the router starts at once: the
+  /// local server answers two requests at a time and routes in well under a
+  /// second, so the hold - paid on every chat turn - cost more than the
+  /// cancelled call it saved. Small talk still skips the router's answer
+  /// when the fast model says so first (or within this grace); a later
+  /// answer is recorded and changes nothing.
+  static const smallTalkGrace = Duration(milliseconds: 250);
+
+  /// The routing small talk gets in place of the main router's: no tools,
+  /// and the answer is the reply - nothing to rewrite.
+  static const smallTalkRouting = DomainRoutingResult(
+    domains: <String>{},
+    actions: [],
+    responseOutputs: <ResponseOutputType>{},
+    requiresConfirmation: false,
+    requiresSynthesis: false,
+    structured: false,
+  );
+
+  /// A message this unlikely to need a tool is small talk on that answer
+  /// alone - decided before the slower group pick arrives.
+  static const smallTalkSureAt = 0.05;
+
+  /// A message this unlikely to need a tool, with the pick on "none", is
+  /// small talk.
+  static const smallTalkAt = 0.1;
+
+  /// A request at least this likely to need careful reasoning thinks fully.
+  static const carefulAt = 0.7;
+
+  /// Asked in the same call as [question]: same state, about the same cost
+  /// (two questions measured 0.6 s, as one).
+  static const toolsQuestion = NoulQuestion(
+    'Does this message need the assistant to look something up or do '
+        'something with its tools?',
+    yesMeans: 'it asks for information the assistant must fetch, or for an '
+        'action: creating, sending, changing, finding or opening something',
+    noMeans: 'it is small talk, thanks, an acknowledgement, a greeting or a '
+        'general question the assistant can answer from what it knows',
+  );
+
+  static const carefulQuestion = NoulQuestion(
+    'Does answering this need careful, multi-step reasoning?',
+    yesMeans: 'it involves planning, comparing options, resolving a '
+        'conflict, several steps that depend on each other, or building '
+        'something',
+    noMeans: 'it is one simple, clear step: a lookup, a single change or a '
+        'short answer',
+  );
+
   /// How much longer a turn waits for the pick once the main router has
-  /// answered. A slower pick is still recorded, but changes nothing.
-  static const graceAfterRouter = Duration(milliseconds: 1500);
+  /// answered. A slower pick is still recorded, but changes nothing. Was
+  /// 1.5 s; cut 2026-12-19, when the router became faster than the pick
+  /// (~2 s on System One's CPU), so the turn waited out nearly the whole
+  /// grace for a pick that only ever adds a group the router left out.
+  /// When the router fails the pick still gets the client's full timeout.
+  static const graceAfterRouter = Duration(milliseconds: 300);
 
   /// Long requests are cut here: the group is in the first lines, and the
   /// call's time grows with its length.
@@ -111,15 +234,109 @@ class FastRouter {
   Future<bool> enabled() async =>
       (await settings.getValue(keyEnabled)) != 'off';
 
-  /// The pick, or null when no model is set up, routing is off, or the
-  /// model did not answer. Never throws.
+  /// `off` stops the speed decisions (small talk, careful reasoning, draft
+  /// check, speech while thinking) and keeps routing.
+  static const keySpeed = 'system_one.speed';
+
+  Future<bool> speedEnabled() async =>
+      (await settings.getValue(keySpeed)) != 'off';
+
+  /// The two quick questions - does this need a tool, does it need careful
+  /// thought - each as its own request, "tools" first. The fast model
+  /// answers one request at a time, so "tools" comes back in about 0.5 s
+  /// without waiting behind "careful", and small talk is decided on it
+  /// alone. Both go before [pick], whose long option list takes the CPU
+  /// model 2-3 s.
+  ///
+  /// [quiet] has only `needsTools`; [speed] adds `careful` once it is in
+  /// (or without it, if that request fails). Either is null when no model
+  /// is set up, the speed decisions are off, or "tools" got no answer.
+  /// Never throws.
+  ({Future<FastRoute?> quiet, Future<FastRoute?> speed}) startSpeed(
+      String message) {
+    final quiet = _askSpeed(message, 'tools', toolsQuestion).then(
+      (answer) => answer?.$1 == null
+          ? null
+          : FastRoute(
+              choice: '',
+              probability: 0,
+              needsTools: answer!.$1,
+              model: answer.$2.model,
+              latencyMs: answer.$2.latencyMs,
+            ),
+    );
+    // One after the other: sent together, the requests reach the server in
+    // whatever order the connections open, and "tools" can end up queued
+    // behind the others (seen on the phone: 3 s instead of 0.6 s).
+    final careful =
+        quiet.then((_) => _askSpeed(message, 'careful', carefulQuestion));
+    final speed = quiet.then((q) async {
+      if (q == null) return null;
+      final c = await careful;
+      return FastRoute(
+        choice: '',
+        probability: 0,
+        needsTools: q.needsTools,
+        careful: c?.$1,
+        model: q.model,
+        latencyMs: q.latencyMs,
+      );
+    });
+    return (quiet: quiet, speed: speed);
+  }
+
+  /// Opens the connection to the fast model ahead of a turn - a voice
+  /// session calls it while the user is still speaking. Never throws.
+  Future<void> warmUp() async {
+    try {
+      if (!await enabled() || !await speedEnabled()) return;
+      final c = client ?? await SystemOneClient.fromSettings(settings);
+      await c?.warmUp();
+    } catch (_) {
+      // Only an optimisation.
+    }
+  }
+
+  /// [startSpeed], then [pick] once both quick answers are in - the group
+  /// question last, so it never holds up the small-talk decision.
+  ({Future<FastRoute?> quiet, Future<FastRoute?> speed, Future<FastRoute?> route})
+      startAll(String message) {
+    final speed = startSpeed(message);
+    return (
+      quiet: speed.quiet,
+      speed: speed.speed,
+      route: speed.speed.then((_) => pick(message)),
+    );
+  }
+
+  /// Both quick answers together: see [startSpeed].
+  Future<FastRoute?> pickSpeed(String message) => startSpeed(message).speed;
+
+  Future<(double?, SystemOneResult)?> _askSpeed(
+      String message, String key, SystemOneQuestion question) async {
+    try {
+      if (message.trim().isEmpty || !await enabled() || !await speedEnabled()) {
+        return null;
+      }
+      final c = client ?? await SystemOneClient.fromSettings(settings);
+      if (c == null) return null;
+      final result =
+          await c.decide(state: stateFor(message), questions: {key: question});
+      return (result.answers[key]?.noul, result);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The group pick, or null when no model is set up, routing is off, or
+  /// the model did not answer. Never throws.
   Future<FastRoute?> pick(String message) async {
     try {
       if (message.trim().isEmpty || !await enabled()) return null;
       final c = client ?? await SystemOneClient.fromSettings(settings);
       if (c == null) return null;
-      final result = await c.decide(
-          state: stateFor(message), questions: const {'route': question});
+      final result = await c
+          .decide(state: stateFor(message), questions: const {'route': question});
       final answer = result.answers['route'];
       final choice = answer?.choice;
       if (answer == null || choice == null) return null;
@@ -226,6 +443,163 @@ class FastRouter {
         model: fast.model,
         latencyMs: fast.latencyMs,
       ));
+    } catch (_) {
+      // A lost record must not cost the turn.
+    }
+  }
+
+  /// A draft this likely to answer the request completely is sent as it is
+  /// when the only objection to it is a soft one (see [softRewriteReasons]).
+  static const draftCompleteAt = 0.85;
+
+  /// How long the reply waits for that check before rewriting as usual. The
+  /// rewrite is started beside the check (2026-12-19), so this no longer
+  /// adds to a rewritten turn: it only bounds how long a draft can be kept.
+  static const draftCheckWait = Duration(milliseconds: 2000);
+
+  /// `DraftDelivery` objections a confident "it already answers" may
+  /// overrule. The hard ones - failed tools, changes, escalation, markup,
+  /// tool names, unsupported dates - always rewrite.
+  static const softRewriteReasons = {
+    'too_short',
+    'unresolved_action',
+    'read_nothing',
+  };
+
+  static const draftQuestion = NoulQuestion(
+    'Does the assistant\'s draft reply fully answer what the user asked?',
+    yesMeans: 'it gives everything the user asked for, or says plainly that '
+        'it was done, and needs nothing added',
+    noMeans: 'it misses part of the request, only promises to do something, '
+        'is cut off, or answers a different question',
+  );
+
+  /// Whether [draft] already answers [request]: the probability, or null
+  /// when System One is off, unreachable or too slow. Recorded either way.
+  Future<double?> draftAnswers({
+    required String request,
+    required String draft,
+    required String reason,
+  }) async {
+    try {
+      if (!await enabled() || !await speedEnabled()) return null;
+      final c = client ?? await SystemOneClient.fromSettings(settings);
+      if (c == null) return null;
+      String cut(String t, int n) =>
+          t.length > n ? '${t.substring(0, n)}...' : t;
+      final result = await c.decide(
+        state: 'The user said to their assistant: "${cut(request.trim(), maxMessageChars)}"\n'
+            'After using its tools, the assistant drafted this reply: '
+            '"${cut(draft.trim(), 1200)}"',
+        questions: const {'complete': draftQuestion},
+      ).timeout(draftCheckWait);
+      final p = result.answers['complete']?.noul;
+      if (p == null) return null;
+      try {
+        await SystemOneDecisionRepository(database).record(SystemOneDecision(
+          purpose: FastDecisions.purposeDraftComplete,
+          subject: '$reason: ${cut(request.trim(), 200)}',
+          probability: p,
+          applied: p >= draftCompleteAt,
+          model: result.model,
+          latencyMs: result.latencyMs,
+        ));
+      } catch (_) {}
+      return p;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// What something said while the assistant was working means.
+  static const speechQuestion = ChoiceQuestion(
+    'While the assistant was working on the request, the user said '
+        'something more. What is it?',
+    {
+      'addition': 'adds to or corrects the request: more detail, another '
+          'thing to do as well, a changed time, name or amount',
+      'new_request': 'drops the first request and asks for something '
+          'unrelated instead',
+      'cancel': 'tells the assistant to stop or not do it',
+      'acknowledgement': 'filler or an acknowledgement such as "okay", '
+          '"sure", "take your time"',
+      'not_for_assistant': 'speech to someone else in the room, not to the '
+          'assistant',
+    },
+  );
+
+  /// How sure that answer must be to act on it. Below this, the words are
+  /// added to the request and the main AI works out what they meant.
+  static const speechSureAt = 0.8;
+
+  /// How long the session waits for it. The run it is about carries on
+  /// meanwhile, so waiting costs little; the answer itself takes the CPU
+  /// model about 0.7 s, plus about 0.7 s from the phone through the Funnel.
+  static const speechCheckWait = Duration(milliseconds: 2500);
+
+  /// The choice for [said] (one of [speechQuestion]'s options) when sure,
+  /// else null. Recorded either way.
+  Future<String?> speechWhileWorking({
+    required String request,
+    required String said,
+  }) async {
+    try {
+      if (!await enabled() || !await speedEnabled()) return null;
+      final c = client ?? await SystemOneClient.fromSettings(settings);
+      if (c == null) return null;
+      String cut(String t) => t.length > maxMessageChars
+          ? '${t.substring(0, maxMessageChars)}...'
+          : t;
+      final result = await c.decide(
+        state: 'The user asked their assistant: "${cut(request.trim())}"\n'
+            'While it worked, the user said: "${cut(said.trim())}"',
+        questions: const {'speech': speechQuestion},
+      ).timeout(speechCheckWait);
+      final answer = result.answers['speech'];
+      final choice = answer?.choice;
+      if (answer == null || choice == null) return null;
+      final sure = answer.choiceProbability >= speechSureAt;
+      try {
+        await SystemOneDecisionRepository(database).record(SystemOneDecision(
+          purpose: FastDecisions.purposeSpeechWhileThinking,
+          subject: '$choice: ${cut(said.trim())}',
+          probability: answer.choiceProbability,
+          applied: sure,
+          model: result.model,
+          latencyMs: result.latencyMs,
+        ));
+      } catch (_) {}
+      return sure ? choice : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Records what the speed questions said and whether the turn used it.
+  Future<void> recordHints(
+      FastRoute fast, TurnHints hints, String subject) async {
+    final repo = SystemOneDecisionRepository(database);
+    try {
+      if (fast.needsTools != null) {
+        await repo.record(SystemOneDecision(
+          purpose: FastDecisions.purposeSmallTalk,
+          subject: subject,
+          probability: fast.needsTools!,
+          applied: hints.smallTalk,
+          model: fast.model,
+          latencyMs: fast.latencyMs,
+        ));
+      }
+      if (fast.careful != null) {
+        await repo.record(SystemOneDecision(
+          purpose: FastDecisions.purposeCareful,
+          subject: subject,
+          probability: fast.careful!,
+          applied: hints.careful,
+          model: fast.model,
+          latencyMs: fast.latencyMs,
+        ));
+      }
     } catch (_) {
       // A lost record must not cost the turn.
     }

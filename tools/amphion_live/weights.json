@@ -1,0 +1,30 @@
+{
+  "amphionlive-1.7b": {
+    "audio_proj.safetensors": "e967573178b6d73cea38c45f96b5de76d5fe44478d87804bcf5f18edf501c7b8",
+    "chat_template.jinja": "59a64ebb4df6d1489d09a91267cf3ceb106162d4a893c4f84833cfb8c897ff63",
+    "config.json": "d90aef4c6f77ef50f7893409e53ff1ec482548a64950141ad910c5fdddb80944",
+    "duplex_config.json": "de53b401fc531662f8d3851db02fcb6a6cc8adeabcd6de9b2378b12ed07e1a71",
+    "generation_config.json": "5292414bc5c987a1498cf50e6370ecf4939f451e023c74bb3facbdce8445a153",
+    "heads.safetensors": "0b340998d01ede9935151f0fc4650eb659694ce1c986b247351d7f6b59a92680",
+    "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "LICENSE-BASE-QWEN.txt": "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e",
+    "LICENSE-MIMO.txt": "cc1bfe06c8a1e496a99ade12a095bebc8fa564b2361c019cef251c332e48a052",
+    "model-00001-of-00002.safetensors": "9aa1038e519077c2b7721d9e4108e326c1cf36af9d7447add2e9eed4da3e9d71",
+    "model-00002-of-00002.safetensors": "e2a5fc3d20f89c7fc83732ab62ef1ab710b3d045d022286741546311c2c453cf",
+    "model.safetensors.index.json": "92516a1573bfeca084b28f37056714b85e72af62e2250478fdc2d848c4dc1e45",
+    "NOTICE": "9c7a3e369da819aebf90254feb85e47e7112626a1b83c41716245ad908ea84b8",
+    "NOTICE-BASE.txt": "53961a1040f5036beaf24df8010ff7937ffe7649dff83e32fbe803774f8534d2",
+    "README.md": "c4d094269dffa5dccc08ca02c554188f49af117529a4b12bd402727a72a58388",
+    "tokenizer.json": "bcf03774334462d6e34b5005cb11120a62275f146ee2953e68731ecdbce84fbb",
+    "tokenizer_config.json": "1cc816812993bff176eb4f7495433b736f06fba9b6e7b05cac7b4a1780650c95"
+  },
+  "nemotron": {
+    "config.json": "62d186fd91f518e00e7867500f1f5819225e8ee95ea3e21b546514bf2048e845",
+    "generation_config.json": "993e5d4cb74a6fe9d6e7084a76b3313c1446740679be4676570c23b664fdc07e",
+    "model.safetensors": "9eebdd6590289cb3030f310858f3df93256600a800a3e8200c5993d5f967e174",
+    "processor_config.json": "ec47870f1091ea4f25539208387b45b902c92d0e3f997a30061ef88f73437ab0",
+    "README.md": "a3344caadf796c084c6b90a9fa5978068fd45e3a019790bebe50489bb3c0f7b7",
+    "tokenizer.json": "3f3d481deb073b64c2082e8c7860d487a3a62774bf4e9e4faac83007e181f246",
+    "tokenizer_config.json": "5c641c5b3f50702a60082690d27c1ce7fcb5a92c4a624793bcae0f21eda3d6e0"
+  }
+}

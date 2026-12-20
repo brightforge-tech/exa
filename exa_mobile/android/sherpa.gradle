@@ -1,4 +1,5 @@
-// sherpa-onnx: on-device keyword spotting for "Hey Exa".
+// sherpa-onnx: on-device keyword spotting for "Hey Exa", and the streaming
+// recogniser that transcribes the conversation after it.
 //
 // Fetched at build time rather than committed: ~40 MB of native library and
 // model the repository does not need to carry. Every file is pinned to a
@@ -15,6 +16,15 @@ def sherpaDir = rootProject.file('.sherpa')
 def sherpaAar = new File(sherpaDir, "sherpa-onnx-static-link-onnxruntime-${sherpaVersion}.aar")
 def sherpaClasses = new File(sherpaDir, "sherpa-onnx-classes-${sherpaVersion}.jar")
 def kwsArchive = new File(sherpaDir, 'sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2')
+// The streaming recogniser that takes over the microphone after "Hey Exa".
+// Chosen over zipformer-en-2023-06-26 on synthetic voice commands: 0.6% vs
+// 10.3% word errors at half the compute. ~71 MB unpacked, all in the APK.
+def asrArchive = new File(sherpaDir, 'sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06.tar.bz2')
+// The final pass: when the streaming recogniser ends a sentence, Parakeet
+// TDT 0.6B v2 (NVIDIA, CC-BY-4.0; English) transcribes that sentence's audio
+// again and its text is the one the app gets. ~660 MB in the APK, loaded
+// only while a conversation is running.
+def finalArchive = new File(sherpaDir, 'sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2')
 def kwsAssets = new File(sherpaDir, 'assets')
 
 def sha256 = { File f ->
@@ -78,6 +88,36 @@ if (!rootProject.ext.has('sherpaPrepared')) {
         }
     }
     new File(kwsDir, 'keywords.txt').text = '▁HE Y ▁EX A @WAKE_HEY_EXA\n'
+
+    fetch("${base}/asr-models/${asrArchive.name}", asrArchive,
+        'c8676e5ff9ac2a85296e53ee0fd4d5fb1db6770e7a7647166eeafe349ade6834')
+    def asrWanted = ['encoder.onnx', 'decoder.onnx', 'joiner.onnx', 'tokens.txt']
+    def asrDir = new File(kwsAssets, 'asr')
+    if (!asrWanted.every { new File(asrDir, it).exists() }) {
+        rootProject.copy {
+            from(rootProject.tarTree(rootProject.resources.bzip2(asrArchive))) {
+                include asrWanted.collect { "**/${it}" }
+                eachFile { it.path = it.name }
+            }
+            into asrDir
+            includeEmptyDirs = false
+        }
+    }
+
+    fetch("${base}/asr-models/${finalArchive.name}", finalArchive,
+        '6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714')
+    def finalWanted = ['encoder.int8.onnx', 'decoder.int8.onnx', 'joiner.int8.onnx', 'tokens.txt']
+    def finalDir = new File(kwsAssets, 'asr-final')
+    if (!finalWanted.every { new File(finalDir, it).exists() }) {
+        rootProject.copy {
+            from(rootProject.tarTree(rootProject.resources.bzip2(finalArchive))) {
+                include finalWanted.collect { "**/${it}" }
+                eachFile { it.path = it.name }
+            }
+            into finalDir
+            includeEmptyDirs = false
+        }
+    }
 }
 
 ext.sherpaAar = sherpaAar

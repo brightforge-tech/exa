@@ -1,3 +1,4 @@
+import 'package:clock/clock.dart';
 import 'package:intl/intl.dart';
 
 /// Renders a datetime the way the agent should repeat it back to the user.
@@ -12,13 +13,51 @@ import 'package:intl/intl.dart';
 /// Thursday gets announced as "set for Tuesday", so the confirmation and the
 /// Reminders screen disagree and the user cannot tell which one is real.
 /// Handing the model the weekday turns a computation into a copy.
-String agentDateTimeLabel(DateTime value) =>
-    DateFormat('EEEE, MMMM d, y').format(value) +
-    DateFormat(" 'at' HH:mm").format(value);
+///
+/// Always in the phone's local time. Events synced from the phone's
+/// calendar are stored in UTC, and formatted as stored a 9:00 event was
+/// read out as "13:00" - the screens, which convert, showed 9:00.
+String agentDateTimeLabel(DateTime value) {
+  final local = value.toLocal();
+  return DateFormat('EEEE, MMMM d, y').format(local) +
+      DateFormat(" 'at' HH:mm").format(local);
+}
+
+/// How far [value] is from now in calendar days, said the way a person
+/// would: "today", "tomorrow", "3 days ago", "in 2 weeks", "4 months ago".
+///
+/// The model is handed this rather than asked to subtract dates: asked to
+/// judge from the dates alone, it called tasks due in September "not
+/// overdue" in December.
+String agentRelativeLabel(DateTime value, {DateTime? now}) {
+  final at = (now ?? clock.now()).toLocal();
+  // Local, like [agentDateTimeLabel]: a UTC evening is the next day there.
+  final local = value.toLocal();
+  final today = DateTime(at.year, at.month, at.day);
+  final day = DateTime(local.year, local.month, local.day);
+  final days = day.difference(today).inDays;
+  if (days == 0) return 'today';
+  if (days == 1) return 'tomorrow';
+  if (days == -1) return 'yesterday';
+  final n = days.abs();
+  final String span;
+  if (n < 14) {
+    span = '$n days';
+  } else if (n < 60) {
+    final weeks = (n / 7).round();
+    span = '$weeks weeks';
+  } else if (n < 730) {
+    final months = (n / 30.44).round();
+    span = '$months months';
+  } else {
+    span = '${(n / 365.25).round()} years';
+  }
+  return days > 0 ? 'in $span' : '$span ago';
+}
 
 /// Date-only variant, for fields with no meaningful time component.
 String agentDateLabel(DateTime value) =>
-    DateFormat('EEEE, MMMM d, y').format(value);
+    DateFormat('EEEE, MMMM d, y').format(value.toLocal());
 
 /// The next [days] calendar days as `Weekday = ISO date` lines.
 ///

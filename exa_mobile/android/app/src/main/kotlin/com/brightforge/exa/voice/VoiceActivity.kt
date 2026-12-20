@@ -35,8 +35,13 @@ class VoiceActivity : FlutterActivity() {
             )
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        // The speech recogniser needs the microphone the wake word holds.
-        WakeWordService.send(this, WakeWordService.ACTION_PAUSE)
+        // Android's speech recogniser needs the microphone the wake word
+        // holds. Exa's own shares it: the spotter rests while a session
+        // listens and is back the moment the session lets go, so pausing
+        // it here would only leave "Hey Exa" deaf until this screen closes.
+        if (!VoiceAudio.hasModel(this)) {
+            WakeWordService.send(this, WakeWordService.ACTION_PAUSE)
+        }
     }
 
     override fun onDestroy() {

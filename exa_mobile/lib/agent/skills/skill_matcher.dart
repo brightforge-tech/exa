@@ -117,6 +117,28 @@ class SkillMatcher {
     return result;
   }
 
+  /// Whether running [skill] as written would answer all of [request].
+  ///
+  /// A deterministic skill runs fixed steps, so whatever else the request
+  /// asks for is silently dropped: "what tasks do I have this week, and the
+  /// overdue ones" matches the overdue skill word for word on "what tasks
+  /// overdue", yet its lookup covers only half of it. Most of the request's
+  /// words have to be the skill's own words for it to run unattended.
+  static bool coversRequest(WorkflowSkill skill, String request) {
+    const filler = {
+      'do', 'does', 'have', 'has', 'any', 'all', 'ones', 'one', 'with',
+      'what', 'which', 'it', 'them', 'now', 'right', 'exa', 'hey', 'okay',
+      'ok', 'just', 'also', 'too',
+    };
+    final asked = _tokens(request).difference(filler);
+    if (asked.isEmpty) return true;
+    final known = <String>{
+      ..._tokens('${skill.name.replaceAll('_', ' ')} ${skill.description}'),
+      for (final trigger in skill.triggerExamples) ..._tokens(trigger),
+    };
+    return asked.intersection(known).length / asked.length >= 0.6;
+  }
+
   static double _max(double a, double b) => a > b ? a : b;
 
   /// Directional overlap: how much of the trigger's meaning the request

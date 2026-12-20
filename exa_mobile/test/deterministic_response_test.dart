@@ -105,7 +105,8 @@ void main() {
       );
       expect(rendered, isNotNull);
       expect(rendered!.kind, 'task_created');
-      expect(rendered.message, contains('Task created: Submit tax documents'));
+      expect(rendered.message,
+          contains('I\'ve added "Submit tax documents" to your tasks'));
       // The label is copied, never recomputed.
       expect(rendered.message, contains('Friday, July 31 at 4:00 PM'));
     });
@@ -168,8 +169,8 @@ void main() {
         ],
       );
       expect(rendered, isNotNull);
-      expect(rendered!.message, contains('Tasks created (2)'));
-      expect(rendered.message, contains('- One'));
+      // Said in a sentence, so it reads aloud as well as it reads.
+      expect(rendered!.message, 'I\'ve added these tasks: One and Two.');
     });
 
     test('mixed tools are left to the model', () {
@@ -198,9 +199,12 @@ void main() {
       expect(plan, isNotNull);
       final rendered = plan!.render();
       expect(rendered, startsWith('Three things need you today.'));
-      expect(rendered, contains('Done:'));
-      expect(rendered, contains('- Digested 12 emails'));
-      expect(rendered, contains('Next: Reply to Amy'));
+      expect(rendered, contains('Digested 12 emails.'));
+      expect(rendered, contains('One thing to watch: One deadline had no date.'));
+      expect(rendered, contains('Reply to Amy about the report refresh'));
+      // Spoken style: no labelled sections or bullet lines.
+      expect(rendered, isNot(contains('- ')));
+      expect(rendered, isNot(contains('Done:')));
     });
 
     test('an empty plan is null rather than an empty shell', () {

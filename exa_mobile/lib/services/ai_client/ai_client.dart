@@ -107,6 +107,53 @@ class AiException implements Exception {
   String toString() => message;
 }
 
+/// A request stopped because the turn it belonged to was replaced (the
+/// user added to or changed what they asked while Exa was working).
+/// Not an error to show: the newer turn answers instead.
+class AiCancelledException extends AiException {
+  const AiCancelledException()
+      : super('Stopped: replaced by a newer request');
+}
+
+/// Stops a whole agent turn: its model request in flight is aborted on the
+/// server, and nothing further - no model call, no tool - starts after.
+class AiCancelToken {
+  AiCancelToken();
+
+  /// A token cancelled with [parent] (when there is one), or on its own.
+  factory AiCancelToken.child(AiCancelToken? parent) {
+    final token = AiCancelToken();
+    parent?.whenCancelled.then((_) => token.cancel());
+    return token;
+  }
+
+  final _cancelled = Completer<void>();
+
+  bool get isCancelled => _cancelled.isCompleted;
+
+  /// Completes when [cancel] is called; an HTTP abort trigger.
+  Future<void> get whenCancelled => _cancelled.future;
+
+  void cancel() {
+    if (!_cancelled.isCompleted) _cancelled.complete();
+  }
+
+  /// Throws [AiCancelledException] when cancelled.
+  void check() {
+    if (isCancelled) throw const AiCancelledException();
+  }
+
+  static const _zoneKey = #exaAiCancel;
+
+  /// The token of the turn running in this zone, if it has one. Carried like
+  /// [ReasoningEffort]: it reaches every request a turn makes.
+  static AiCancelToken? get current => Zone.current[_zoneKey] as AiCancelToken?;
+
+  /// Runs [body] with [token] as [current].
+  static Future<T> run<T>(AiCancelToken token, Future<T> Function() body) =>
+      runZoned(body, zoneValues: {_zoneKey: token});
+}
+
 /// How hard a reasoning model is asked to think, for every request made
 /// inside [run].
 ///
@@ -122,6 +169,8 @@ class AiException implements Exception {
 class ReasoningEffort {
   ReasoningEffort._();
 
+  /// No thinking at all.
+  static const none = 'none';
   static const low = 'low';
   static const medium = 'medium';
   static const high = 'high';

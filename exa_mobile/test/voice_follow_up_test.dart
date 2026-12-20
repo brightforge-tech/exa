@@ -156,5 +156,67 @@ void main() {
       expect(spokenYesNo('cancel that'), isFalse);
       expect(spokenYesNo('maybe later'), isNull);
     });
+
+    test('an announcement is dismissed, accepted, or answered directly', () {
+      for (final no in ['No', 'no thanks', 'Not now.', 'maybe later', 'nope']) {
+        expect(announcementReply(no, asked: false), AnnouncementReply.decline,
+            reason: no);
+      }
+      for (final yes in ['Yes', 'yeah', 'sure', 'go ahead']) {
+        expect(announcementReply(yes, asked: false), AnnouncementReply.accept,
+            reason: yes);
+      }
+      for (final ask in [
+        'when is it due',
+        'no, move it to Friday instead please',
+        'yes and add a reminder for tomorrow',
+      ]) {
+        expect(announcementReply(ask, asked: false), AnnouncementReply.turn,
+            reason: ask);
+      }
+      // After a question Exa asked, a plain no still ends it; a yes or
+      // anything more is the answer, for the assistant to act on.
+      for (final no in ['no', 'No.', 'nope', 'not now', 'no thanks']) {
+        expect(announcementReply(no, asked: true), AnnouncementReply.decline,
+            reason: no);
+      }
+      expect(announcementReply('yes', asked: true), AnnouncementReply.turn);
+      expect(announcementReply('no, move it to Friday', asked: true),
+          AnnouncementReply.turn);
+    });
+  });
+
+  group('speech while Exa is thinking', () {
+    test('listening noises and wait change nothing', () {
+      for (final said in ['', 'yeah', 'Mm hm.', 'okay', 'wait', 'Hey Exa']) {
+        expect(speechWhileThinking(said), WhileThinking.ignore, reason: said);
+      }
+    });
+
+    test('never mind drops the request', () {
+      for (final said in ['Never mind.', 'cancel that', 'forget it']) {
+        expect(speechWhileThinking(said), WhileThinking.cancel, reason: said);
+      }
+    });
+
+    test('stop and goodbye end the session as usual', () {
+      for (final said in ['Stop.', 'goodbye']) {
+        expect(speechWhileThinking(said), WhileThinking.replace, reason: said);
+      }
+    });
+
+    test('corrections, additions and new requests join the original', () {
+      for (final said in [
+        'No, Flo.',
+        'not flu, Flo',
+        'actually make it tomorrow at nine instead',
+        'and tell Caleb too',
+        'also add that I will be ten minutes late',
+        'what is the weather like in Leeds today',
+        'Friday',
+      ]) {
+        expect(speechWhileThinking(said), WhileThinking.amend, reason: said);
+      }
+    });
   });
 }

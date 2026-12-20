@@ -5,8 +5,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../services/voice/follow_ups.dart';
 import '../../services/voice/speech_output.dart';
 import '../../services/voice/wake_phrase.dart';
+import 'wake_training_dialog.dart';
 import '../../shared/providers.dart';
 import '../../shared/theme/exa_theme.dart';
+import 'speech_profile_screen.dart';
+import 'voice_servers_screen.dart';
 
 /// Exa as the phone's assistant, "Hey Exa", and what Exa tells you about
 /// the things it adds by itself.
@@ -274,6 +277,37 @@ class _VoiceSettingsScreenState extends ConsumerState<VoiceSettingsScreen>
               ],
             ),
           ),
+          ListTile(
+            leading: const Icon(Icons.record_voice_over_outlined),
+            title: const Text('Teach Exa your voice'),
+            subtitle: Text(WakePhrase.learnedFrom(s.wakeKeywords).isEmpty
+                ? 'If Exa misses "${s.wakePhrase}" the way you say it, say '
+                    'it a few times so Exa learns your accent.'
+                : 'Exa has learned '
+                    '${WakePhrase.learnedFrom(s.wakeKeywords).length} way'
+                    '${WakePhrase.learnedFrom(s.wakeKeywords).length == 1 ? '' : 's'}'
+                    ' you say it. Tap to teach it more.'),
+            enabled: s.wakeConfigured && !_busy,
+            onTap: () async {
+              final status = await showWakeTraining(context, s);
+              if (status != null && mounted) {
+                setState(() => _status = status);
+                _say('Exa now knows how you say "${s.wakePhrase}".');
+              }
+            },
+            trailing: WakePhrase.learnedFrom(s.wakeKeywords).isEmpty
+                ? null
+                : TextButton(
+                    onPressed: () async {
+                      final built = WakePhrase.forPhrase(s.wakePhrase).value;
+                      if (built == null) return;
+                      final status = await _voice.configureWakeWord(
+                          phrase: built.phrase, keywords: built.keywords);
+                      if (mounted) setState(() => _status = status);
+                    },
+                    child: const Text('Forget'),
+                  ),
+          ),
           if (s.wakePhrase != WakePhrase.defaultPhrase)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
@@ -338,6 +372,7 @@ class _VoiceSettingsScreenState extends ConsumerState<VoiceSettingsScreen>
             subtitle: Text(
                 'Exa opens its voice session - over the lock screen too - '
                 'tells you what it added and asks its follow-up questions. '
+                'Answer straight away, or say "not now". '
                 'Never during your quiet hours.'
                 '${_announce && _quietNow ? '\nQuiet hours are on now, so '
                     'Exa only notifies.' : ''}'
@@ -371,6 +406,25 @@ class _VoiceSettingsScreenState extends ConsumerState<VoiceSettingsScreen>
                 'Sends a sample, exactly as a real one goes out'),
             onTap: _testAnnouncement,
           ),
+          heading('Conversation'),
+          ListTile(
+            leading: const Icon(Icons.hearing),
+            title: const Text('Speech recognition'),
+            subtitle: const Text('Trinidadian English, place names and personal corrections'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+              builder: (_) => const SpeechProfileScreen(),
+            )),
+          ),
+          ListTile(
+            leading: const Icon(Icons.graphic_eq),
+            title: const Text('Voice servers'),
+            subtitle: const Text('Connect Qwen for quick replies and Phonon for speech'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+              builder: (_) => const VoiceServersScreen(),
+            )),
+          ),
           heading('Try it'),
           ListTile(
             leading: const Icon(Icons.record_voice_over),
@@ -382,8 +436,7 @@ class _VoiceSettingsScreenState extends ConsumerState<VoiceSettingsScreen>
             leading: const Icon(Icons.volume_up_outlined),
             title: const Text('Test Exa\'s voice'),
             subtitle: const Text(
-                'Uses the phone\'s text-to-speech voice, chosen in Android '
-                'settings'),
+                'Uses Phonon when enabled, with the phone voice as fallback'),
             onTap: () => ref.read(speechOutputProvider).speak(
                 "Hi, I'm Exa. This is how I sound."),
           ),

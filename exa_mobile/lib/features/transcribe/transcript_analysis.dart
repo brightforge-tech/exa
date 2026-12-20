@@ -8,6 +8,7 @@ import '../../data/repositories/settings_repository.dart';
 import '../../services/ai_client/ai_client.dart';
 import '../../services/ai_client/local_endpoint_client.dart';
 import '../../shared/providers.dart';
+import '../../services/ai_client/model_calls.dart';
 
 /// One action item the model found in a transcript, before the user has
 /// approved it.
@@ -109,7 +110,9 @@ Future<List<ExtractedTask>?> extractTasksFromTranscript({
   DateTime? now,
 }) async {
   final today = now ?? DateTime.now();
-  final response = await client.createMessage(
+  final response = await ModelCalls.run(
+      ModelCall.transcriptTasks,
+      () => client.createMessage(
     apiKey: apiKey,
     model: model,
     system: _extractionSystemPrompt,
@@ -123,7 +126,7 @@ Future<List<ExtractedTask>?> extractTasksFromTranscript({
       },
     ],
     maxTokens: 2048,
-  );
+  ));
   return parseExtractedTasks(response.text);
 }
 

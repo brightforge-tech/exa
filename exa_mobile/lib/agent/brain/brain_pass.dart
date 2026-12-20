@@ -24,6 +24,7 @@ import '../../data/repositories/system_one_decision_repository.dart';
 import '../../data/repositories/task_repository.dart';
 import '../../services/ai_client/ai_client.dart';
 import '../../services/ai_client/system_one_client.dart';
+import 'conversation_yield.dart';
 import '../../services/api/api_connector.dart';
 import '../../services/api/api_watch_runner.dart';
 import '../../services/notifications/notification_service.dart';
@@ -170,7 +171,11 @@ class BrainPass {
   /// Runs one pass. [force] is "Think now": it ignores the interval and
   /// the recent-chat window (the user asking is the point), but still never
   /// runs beside a scheduled job or another thinking pass.
+  /// Set when this pass's thinking call stopped for a conversation.
+  bool _yielded = false;
+
   Future<BrainPassResult> run({bool force = false, Duration? budget}) async {
+    _yielded = false;
     final startedAt = clock.now();
     final config = await BrainSettings.load(settings);
     if (!config.enabled && !force) {
@@ -284,8 +289,13 @@ class BrainPass {
       // 6. Tell the user once.
       if (config.notify) notified = await _notify();
 
-      await settings.setValue(
-          BrainSettings.keyLastPass, clock.now().toIso8601String());
+      // A pass the user interrupted has not had its turn: not stamped, so
+      // it runs again at the next quiet moment instead of 15 minutes on.
+      if (_yielded) preempted = true;
+      if (!preempted) {
+        await settings.setValue(
+            BrainSettings.keyLastPass, clock.now().toIso8601String());
+      }
       if (insightsAdded + approvalsAdded + setAside > 0 || preempted) {
         await diagnostics.record(
           code: preempted ? 'THINKING_PREEMPTED' : 'BRAIN_PASS',
@@ -762,10 +772,25 @@ class BrainPass {
         if (attempt == 2 && !await stillIdle(config, force)) break;
         AiResponse? response;
         try {
-          response = await orchestrator.think(
-            system: BrainJudgement.system,
-            prompt: attempt == 1 ? prompt : '$prompt\n\n${BrainJudgement.retryNote}',
+          // Stops mid-answer if the user starts talking to Exa: their
+          // request must not queue behind this one on the AI server.
+          response = await yieldingToConversation(
+            _database,
+            () => orchestrator.think(
+              system: BrainJudgement.system,
+              prompt: attempt == 1
+                  ? prompt
+                  : '$prompt\n\n${BrainJudgement.retryNote}',
+            ),
           );
+        } on AiCancelledException {
+          _yielded = true;
+          await diagnostics.record(
+            code: 'BRAIN_YIELDED',
+            message: 'Stopped thinking because you started talking to Exa; '
+                'it picks up again at the next quiet moment.',
+          );
+          break;
         } catch (e) {
           await diagnostics.warn(
             code: 'BRAIN_MODEL_FAILED',

@@ -665,14 +665,17 @@ void main() {
                 'there is nothing to report.'),
       ).client);
 
-      await stack.runner.runJob(await job(stack.database));
+      final outcome = await stack.runner.runJob(await job(stack.database));
 
-      expect(seen.rewrites, isNotEmpty);
+      // Not sent as written: the listing is written in code from the same
+      // rows instead, with no call to rewrite it.
+      expect(outcome.summary, isNot(contains('list_tasks')));
       final turn = [
         for (final log in await ToolCallRepository(stack.database).recent())
           if (log.toolName == 'agent_turn') jsonDecode(log.outputJson!) as Map,
       ].single;
-      expect(turn['draft_rewritten_because'], 'names_a_tool');
+      expect(turn['deterministic_render'], 'task_list');
+      expect(seen.rewrites, isEmpty);
     });
 
     test('a plan that includes writing the answer does not force a rewrite',
@@ -772,9 +775,12 @@ void main() {
       ).client);
       await TaskRepository(stack.database).create(title: 'Call the bank');
 
-      await stack.runner.runJob(await job(stack.database));
+      final outcome = await stack.runner.runJob(await job(stack.database));
 
-      expect(seen.rewrites, isNotEmpty);
+      // The invented date never reaches the user: the listing is written
+      // from the row, which has no due date.
+      expect(outcome.summary, isNot(contains('2031')));
+      expect(outcome.summary, contains('Call the bank'));
     });
   });
 }

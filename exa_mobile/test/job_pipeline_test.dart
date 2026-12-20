@@ -8,6 +8,7 @@ import 'package:exa_mobile/agent/orchestrator/agent_orchestrator.dart';
 import 'package:exa_mobile/agent/tools/tool_registry.dart';
 import 'package:exa_mobile/data/database/app_database.dart';
 import 'package:exa_mobile/data/models/scheduled_job.dart';
+import 'package:exa_mobile/data/repositories/agent_activity_repository.dart';
 import 'package:exa_mobile/data/repositories/behavior_repository.dart';
 import 'package:exa_mobile/data/repositories/diagnostics_repository.dart';
 import 'package:exa_mobile/data/repositories/browser_context_repository.dart';
@@ -505,7 +506,8 @@ void main() {
     // Both the action phase and the call that writes the final message get
     // the rule - the finalization call is where it used to be dropped.
     final actionPrompt =
-        systemPrompts.firstWhere((p) => p.contains('You are Exa'));
+        systemPrompts.firstWhere(
+        (p) => p.contains('You are Exa') && !p.contains('# This step:'));
     final synthesisPrompt = systemPrompts
         .firstWhere((p) => p.contains('completing an already-executed'));
     expect(actionPrompt, contains('two short bullet points'));
@@ -572,7 +574,8 @@ void main() {
     await runner.runJob(job);
 
     final actionPrompt =
-        systemPrompts.firstWhere((p) => p.contains('You are Exa'));
+        systemPrompts.firstWhere(
+        (p) => p.contains('You are Exa') && !p.contains('# This step:'));
     expect(actionPrompt, contains('Original rule text'));
     expect(actionPrompt, isNot(contains('Rewritten rule text')));
   });
@@ -781,6 +784,55 @@ void main() {
     final codes = (await DiagnosticsRepository(database).recent())
         .map((event) => event.code);
     expect(codes, contains('JOB_DEFERRED_NO_TIME'));
+  });
+
+  group('while the user is talking to Exa', () {
+    Future<(JobRunner, AppDatabase, JobRepository, ScheduledJob)> dueJob(
+        Duration late) async {
+      final (runner, database, _) = buildStack(null);
+      await database.open(overridePath: inMemoryDatabasePath);
+      addTearDown(database.close);
+      final repository = JobRepository(database);
+      final job = await repository.create(
+        name: 'Chat digest',
+        jobType: 'task_cleanup',
+        scheduleRule: {'type': 'interval', 'minutes': 5},
+      );
+      await database.db.update(
+        'scheduled_jobs',
+        {'next_run_at': DateTime.now().subtract(late).toIso8601String()},
+        where: 'id = ?',
+        whereArgs: [job.id],
+      );
+      return (runner, database, repository, job);
+    }
+
+    test('a due job waits, so the answer does not queue behind it', () async {
+      final (runner, database, repository, job) =
+          await dueJob(const Duration(minutes: 1));
+      final talking = await AgentActivityRepository(database)
+          .begin(ActivitySurface.interactive, detail: 'voice');
+
+      expect(await runner.runDueJobs(triggerSource: 'worker'), 0);
+      expect(await repository.listRuns(job.id), isEmpty,
+          reason: 'left due for the next wake-up, not failed');
+      final codes = (await DiagnosticsRepository(database).recent())
+          .map((event) => event.code);
+      expect(codes, contains('JOB_DEFERRED_CONVERSATION'));
+
+      // The conversation ends: the next wake-up runs it.
+      await talking.end();
+      expect(await runner.runDueJobs(triggerSource: 'worker'), 1);
+    });
+
+    test('a job already long overdue runs anyway', () async {
+      final (runner, database, _, _) = await dueJob(
+          JobRunner.conversationGrace + const Duration(minutes: 1));
+      await AgentActivityRepository(database)
+          .begin(ActivitySurface.interactive, detail: 'chat');
+
+      expect(await runner.runDueJobs(triggerSource: 'worker'), 1);
+    });
   });
 
   test('a run that would outlive the worker budget is cut off and retried',
@@ -1192,6 +1244,7 @@ void main() {
           (((decoded['system'] as List).first as Map)['text'] ?? '') as String;
       // One per turn: the first loop call, before any tool has answered.
       if (systemText.contains('You are Exa') &&
+          !systemText.contains('# This step:') &&
           !jsonEncode(decoded['messages']).contains('tool_result')) {
         turns++;
       }

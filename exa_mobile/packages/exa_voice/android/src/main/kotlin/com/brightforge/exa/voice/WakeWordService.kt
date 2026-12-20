@@ -1,7 +1,6 @@
 package com.brightforge.exa.voice
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -11,10 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Handler
@@ -25,6 +21,7 @@ import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.KeywordSpotter
 import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
 import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 
 /**
@@ -43,11 +40,13 @@ import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
  * Only a `WAKE_` keyword opens the session; a decoy match is the spotter
  * hearing something else, and is ignored.
  *
- * The microphone is handed over, not shared: the moment the wake word is
- * heard - or the voice session opens some other way - detection stops so
- * the speech recogniser gets the mic, and it resumes when the session ends.
- * A session that never reports back is not allowed to leave Exa deaf: the
- * service resumes on its own after [RESUME_FALLBACK_MS].
+ * The microphone itself belongs to [VoiceAudio]. When the phrase is heard
+ * the recording carries on into the conversation, from a moment before the
+ * detection, so "Hey Exa, what's next?" is one breath. When the session
+ * ends the audio comes back here. Paused (Android's own recogniser needs
+ * the mic on phones without the bundled model), the service resumes by
+ * itself after [RESUME_FALLBACK_MS] so a session that never reports back
+ * cannot leave Exa deaf.
  */
 class WakeWordService : Service() {
 
@@ -92,8 +91,7 @@ class WakeWordService : Service() {
         private const val CHANNEL_ID = "exa_wake_word"
         private const val NOTIFICATION_ID = 7410
         private const val RESUME_FALLBACK_MS = 5 * 60_000L
-        private const val SAMPLE_RATE = 16_000
-        private const val CHUNK_SAMPLES = SAMPLE_RATE / 10
+        private const val SAMPLE_RATE = VoiceAudio.SAMPLE_RATE
 
         private const val MODEL_DIR = "kws"
 
@@ -141,7 +139,7 @@ class WakeWordService : Service() {
     }
 
     private var spotter: KeywordSpotter? = null
-    private var worker: Thread? = null
+    private var detector: Spotting? = null
 
     @Volatile
     private var detecting = false
@@ -169,6 +167,7 @@ class WakeWordService : Service() {
             ACTION_RESUME -> {
                 handler.removeCallbacks(resumeFallback)
                 startDetection()
+                updateNotification()
                 return START_STICKY
             }
             ACTION_RELOAD -> {
@@ -230,7 +229,6 @@ class WakeWordService : Service() {
         return KeywordSpotter(assets, config).also { spotter = it }
     }
 
-    @SuppressLint("MissingPermission")
     private fun startDetection() {
         if (detecting) return
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
@@ -248,38 +246,48 @@ class WakeWordService : Service() {
         }
         val keywords = prefs(this).getString(KEY_KEYWORDS, null)
             ?.takeIf { it.isNotBlank() } ?: DEFAULT_KEYWORDS
-        val minBuffer = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        )
-        val record = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuffer, CHUNK_SAMPLES * 2 * 2),
-            )
-        } catch (e: Exception) {
-            fail("Could not open the microphone: ${e.message}")
+        val spotting = Spotting(kws, keywords)
+        if (!VoiceAudio.setStandby(this, spotting) { session -> onWakeWord(session) }) {
+            spotting.close()
+            fail("Could not open the microphone. It may be busy.")
             return
         }
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            fail("The microphone is busy.")
-            return
-        }
+        detector = spotting
         detecting = true
         isListening = true
+        Log.i(TAG, "Listening for the wake word")
         prefs(this).edit().remove(KEY_LAST_ERROR).apply()
         updateNotification()
-        worker = Thread({ listen(kws, keywords, record) }, "exa-wake-word").apply { start() }
     }
 
-    /** The detection loop, on its own thread. */
-    private fun listen(kws: KeywordSpotter, keywords: String, record: AudioRecord) {
-        val stream = try {
+    /**
+     * The spotter, run by [VoiceAudio] on its capture thread. Synchronized
+     * so the service can close it while a block is being decoded.
+     */
+    private class Spotting(
+        private val kws: KeywordSpotter,
+        private val keywords: String,
+    ) : VoiceAudio.Standby {
+        private var stream: OnlineStream? = null
+        private var closed = false
+
+        @Synchronized
+        override fun accept(samples: FloatArray): Boolean {
+            if (closed) return false
+            val s = stream ?: open().also { stream = it }
+            s.acceptWaveform(samples, SAMPLE_RATE)
+            while (kws.isReady(s)) {
+                kws.decode(s)
+                val keyword = kws.getResult(s).keyword
+                if (keyword.isEmpty()) continue
+                kws.reset(s)
+                // A decoy is the spotter hearing something close, not the name.
+                if (keyword.startsWith("WAKE")) return true
+            }
+            return false
+        }
+
+        private fun open(): OnlineStream = try {
             kws.createStream(keywords)
         } catch (e: Throwable) {
             // A phrase the model cannot spell: fall back to "Hey Exa" rather
@@ -287,60 +295,44 @@ class WakeWordService : Service() {
             Log.w(TAG, "Keywords rejected, using the default", e)
             kws.createStream(DEFAULT_KEYWORDS)
         }
-        val buffer = ShortArray(CHUNK_SAMPLES)
-        val samples = FloatArray(CHUNK_SAMPLES)
-        var heard = false
-        try {
-            record.startRecording()
-            while (detecting && !heard) {
-                val n = record.read(buffer, 0, buffer.size)
-                if (n <= 0) continue
-                for (i in 0 until n) samples[i] = buffer[i] / 32768f
-                stream.acceptWaveform(if (n == samples.size) samples else samples.copyOf(n), SAMPLE_RATE)
-                while (kws.isReady(stream)) {
-                    kws.decode(stream)
-                    val keyword = kws.getResult(stream).keyword
-                    if (keyword.isEmpty()) continue
-                    kws.reset(stream)
-                    if (keyword.startsWith("WAKE")) {
-                        heard = true
-                        break
-                    }
-                    // A decoy: the spotter heard something close, not the name.
-                }
-            }
-        } catch (e: Throwable) {
-            Log.w(TAG, "Wake word loop stopped", e)
-            prefs(this).edit().putString(KEY_LAST_ERROR, e.message ?: "$e").apply()
-        } finally {
-            try {
-                record.stop()
-            } catch (_: Exception) {
-            }
-            record.release()
-            stream.release()
+
+        @Synchronized
+        override fun reset() {
+            stream?.release()
+            stream = null
         }
-        if (heard) handler.post { onWakeWord() }
+
+        @Synchronized
+        fun close() {
+            closed = true
+            reset()
+        }
     }
 
     private fun stopDetection() {
+        if (detecting) Log.i(TAG, "Stopped listening for the wake word")
         detecting = false
-        worker?.let {
-            if (it != Thread.currentThread()) it.join(1500)
-        }
-        worker = null
         isListening = false
+        VoiceAudio.setStandby(this, null, null)
+        detector?.close()
+        detector = null
     }
 
     private fun fail(message: String) {
+        Log.w(TAG, "Wake word unavailable: $message")
         prefs(this).edit().putString(KEY_LAST_ERROR, message).apply()
         detecting = false
         isListening = false
         updateNotification()
     }
 
-    /** Heard "Hey Exa": the loop has already let go of the microphone. */
-    private fun onWakeWord() {
+    /**
+     * Heard "Hey Exa": [VoiceAudio] is already transcribing [session]; the
+     * voice session joins it when it starts. Session 0: no bundled model,
+     * and the microphone has been let go for Android's recogniser.
+     */
+    private fun onWakeWord(session: Int) {
+        Log.i(TAG, "Heard the wake word (session $session)")
         // Heard, said at once: the session takes a few seconds to appear,
         // and silence in that time reads as Exa not having heard.
         try {
@@ -355,14 +347,18 @@ class WakeWordService : Service() {
             .putInt(KEY_DETECTIONS, p.getInt(KEY_DETECTIONS, 0) + 1)
             .putLong(KEY_LAST_DETECTION, System.currentTimeMillis())
             .apply()
-        stopDetection()
-        handler.removeCallbacks(resumeFallback)
-        handler.postDelayed(resumeFallback, RESUME_FALLBACK_MS)
+        if (session == 0) {
+            // No bundled recogniser: the microphone is free for Android's,
+            // and this resumes on its own if the session never reports back.
+            stopDetection()
+            handler.removeCallbacks(resumeFallback)
+            handler.postDelayed(resumeFallback, RESUME_FALLBACK_MS)
+        }
         updateNotification()
         if (!VoiceLauncher.open(this, VoiceLauncher.MODE_LISTEN)) {
-            // Could not open over whatever is on screen: resume rather
-            // than leave the user talking to nothing.
-            startDetection()
+            // Could not open over whatever is on screen: back to listening
+            // for the phrase rather than transcribing for nobody.
+            if (session == 0) startDetection() else VoiceAudio.end(session)
         }
     }
 
@@ -412,6 +408,8 @@ class WakeWordService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val phrase = prefs(this).getString(KEY_PHRASE, null) ?: DEFAULT_PHRASE
+        // In a conversation the microphone is transcribing, not spotting.
+        val isListening = isListening && VoiceAudio.activeSession == 0
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(applicationInfo.icon)
             .setContentTitle(

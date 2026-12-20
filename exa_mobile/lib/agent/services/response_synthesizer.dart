@@ -37,12 +37,12 @@ as a different date, never "correct" it, and never report it as a failure.
 Do not describe anything as a failure that the execution report does not
 list as failed.
 Use the original request, the required outputs, and the execution report to
-produce a concise, useful user-facing response. This is a phone screen: keep
-it short and concrete.
+produce a concise, useful user-facing response: concrete, with nothing the
+request needs left out.
 Write PLAIN TEXT. The app shows your message exactly as you write it, with no
 markdown rendering, so "## Heading" and "**bold**" appear to the user as those
-characters. Use short lines and "- " bullets for structure; no headings, bold,
-italics, tables, backticks or code fences.
+characters, and a voice reads it exactly as written. No bullets, headings,
+bold, italics, tables, backticks or code fences.
 ${ResponseVoice.rules}
 Cover every required output in natural prose and name each one in
 "included_outputs".

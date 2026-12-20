@@ -83,6 +83,7 @@ class ScheduleItem {
         'start_at': startAt.toIso8601String(),
         // Quote this, don't re-derive the weekday - see [agentDateTimeLabel].
         'start_at_label': agentDateTimeLabel(startAt),
+        'start_at_relative': agentRelativeLabel(startAt),
         if (endAt != null) 'end_at': endAt!.toIso8601String(),
         if (endAt != null) 'end_at_label': agentDateTimeLabel(endAt!),
         if (leadTimeMinutes > 0) 'lead_time_minutes': leadTimeMinutes,

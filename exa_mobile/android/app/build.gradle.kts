@@ -64,6 +64,12 @@ android {
     // does not depend on (see ExaNotificationListener.messageEntries).
     // The keyword-spotting model, read by WakeWordService from assets/kws.
     sourceSets["main"].assets.srcDir(sherpaAssets)
+    // Stored, not deflated: the models barely compress (Parakeet's int8
+    // weights least of all), and a stored asset loads without first being
+    // inflated into memory.
+    androidResources {
+        noCompress += "onnx"
+    }
 
     testOptions {
         unitTests {

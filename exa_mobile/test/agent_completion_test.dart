@@ -1,10 +1,13 @@
 import 'dart:convert';
 
+import 'package:clock/clock.dart';
 import 'package:exa_mobile/agent/models/tool_execution_record.dart';
 import 'package:exa_mobile/agent/models/turn_contract.dart';
 import 'package:exa_mobile/agent/orchestrator/agent_orchestrator.dart';
+import 'package:exa_mobile/agent/orchestrator/local_schedule.dart';
 import 'package:exa_mobile/agent/tools/tool_registry.dart';
 import 'package:exa_mobile/data/database/app_database.dart';
+import 'package:exa_mobile/data/models/autonomy_level.dart';
 import 'package:exa_mobile/data/repositories/behavior_repository.dart';
 import 'package:exa_mobile/data/repositories/browser_context_repository.dart';
 import 'package:exa_mobile/data/repositories/chat_repository.dart';
@@ -31,12 +34,15 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-ToolRegistry buildRegistry(AppDatabase database) {
+ToolRegistry buildRegistry(AppDatabase database, {bool checkPermissions = false}) {
   final notifications = NotificationService();
   final mailAccounts = MailAccountRepository(database);
   final emails = EmailRepository(database);
   final schedule = ScheduleRepository(database);
   return ToolRegistry(
+    isPermissionEnabled: checkPermissions
+        ? SettingsRepository(database).isPermissionEnabled
+        : null,
     tasks: TaskRepository(database),
     reminders: ReminderRepository(database),
     schedule: schedule,
@@ -144,6 +150,159 @@ void main() {
         behaviors: BehaviorRepository(database),
         settings: SettingsRepository(database),
       );
+
+  group('instant saved schedule', () {
+    late AgentOrchestrator agent;
+    late ScheduleSession session;
+    late int credentialsRead;
+    late int modelCalls;
+    final now = DateTime(2026, 12, 31, 14);
+    Future<AgentTurnResult> ask(String words) => withClock(Clock.fixed(now),
+        () => agent.run(words, scheduleSession: session,
+            onConfirm: (_, _) async => false));
+
+    setUp(() {
+      credentialsRead = 0;
+      modelCalls = 0;
+      session = ScheduleSession();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
+        (call) async {
+          if (call.method == 'read') credentialsRead++;
+          return null;
+        },
+      );
+      agent = AgentOrchestrator(
+        client: ClaudeClient(httpClient: MockClient((_) async {
+          modelCalls++;
+          return textReply('Unexpected model call');
+        })),
+        registry: buildRegistry(database, checkPermissions: true),
+        chat: ChatRepository(database),
+        behaviors: BehaviorRepository(database),
+        settings: SettingsRepository(database),
+      );
+    });
+
+    test('voice quick replies persist once and delegation keeps the original turn', () async {
+      final routed = <String>[];
+      Future<AgentTurnResult> speak(String text) => agent.run(text,
+          scheduleSession: session,
+          onConfirm: (_, _) async => false,
+          voiceReply: (words) async {
+            routed.add(words);
+            return words == 'Hello' ? 'How can I help?' : null;
+          });
+      await speak('What is my next event?');
+      expect(session.canCorrect, isTrue);
+      final greeting = await speak('Hello');
+      expect(greeting.assistantText, 'How can I help?');
+      expect(session.canCorrect, isFalse);
+      expect(credentialsRead, 0);
+      final handoff = await speak('Check my email');
+      expect(handoff.assistantText, contains('API key'));
+      expect(routed, ['Hello', 'Check my email']);
+      final messages = await agent.chat.recent();
+      expect(messages.map((m) => m.role), ['user', 'assistant',
+        'user', 'assistant', 'user', 'assistant']);
+      expect(messages[3].meta?['source'], 'voice_conversation');
+      expect(messages[4].content, 'Check my email');
+      expect((await ToolCallRepository(database).recent()), hasLength(1));
+    });
+
+    test('unattended work never enters the conversation model', () async {
+      final result = await agent.run('hello', voiceReply: (_) async => fail('routed'));
+      expect(result.assistantText, contains('API key'));
+    });
+
+    test('no key, one audit per read, a correction crosses midnight', () async {
+      final calendar = ScheduleRepository(database);
+      await calendar.create(title: 'In progress',
+          startAt: now.subtract(const Duration(hours: 1)),
+          endAt: now.add(const Duration(hours: 1)));
+      await ReminderRepository(database).create(title: 'Call Pat',
+          remindAt: now.add(const Duration(minutes: 5)));
+      final first = await calendar.create(title: 'Supplier review',
+          startAt: now.add(const Duration(hours: 1)));
+      await calendar.create(title: 'Design review', startAt: DateTime(2027));
+      final today = await ask("What's next on my schedule today?");
+      expect(today.assistantText, contains('3:00 PM'));
+      expect(today.assistantText, contains('Supplier review'));
+      expect(today.executionRecords.single.status, ToolExecutionStatus.success);
+      expect(today.executionRecords.single.agentTurnId, today.agentTurnId);
+      final tomorrow = await ask('Actually, tomorrow.');
+      expect(tomorrow.assistantText, contains('Design review'));
+      expect(tomorrow.assistantText, contains('12:00 AM'));
+      final messages = await agent.chat.recent();
+      expect(messages.map((m) => m.role), ['user','assistant','user','assistant']);
+      expect(messages[1].meta?['active_entities'], {'event_id': first.id});
+      final audit = await ToolCallRepository(database).recent();
+      expect(audit.where((log) => log.toolName == 'list_schedule'), hasLength(2));
+      expect(credentialsRead, 0);
+      expect(modelCalls, 0);
+    });
+
+    test('ties have no implicit target, empty day is explicit', () async {
+      for (final title in ['Review', 'Lunch']) {
+        await ScheduleRepository(database).create(
+            title: title, startAt: now.add(const Duration(hours: 1)));
+      }
+      final today = await ask('What is my next event?');
+      expect(today.assistantText, contains('Review'));
+      expect(today.assistantText, contains('Lunch'));
+      expect((await agent.chat.recent()).last.meta?['active_entities'], isNull);
+      expect((await ask('tomorrow')).assistantText, contains('no upcoming events'));
+    });
+
+    test('a whole day is answered on the phone, in order, with spoken times',
+        () async {
+      final calendar = ScheduleRepository(database);
+      await calendar.create(title: 'Dinner', startAt: DateTime(2026, 12, 31, 19));
+      await calendar.create(title: 'Standup',
+          startAt: DateTime(2026, 12, 31, 9),
+          endAt: DateTime(2026, 12, 31, 9, 30));
+      await calendar.create(title: 'Supplier review',
+          startAt: DateTime(2026, 12, 31, 15),
+          endAt: DateTime(2026, 12, 31, 16));
+      final today = await ask("What's on my calendar today?");
+      expect(today.assistantText,
+          'Today you have 3 things: Standup from 9 to 9:30 AM, '
+          'Supplier review from 3 to 4 PM, and Dinner at 7 PM.');
+      expect(modelCalls, 0);
+      expect(credentialsRead, 0);
+    });
+
+    test('a named weekday, then "and Tuesday?"', () async {
+      // 31 December 2026 is a Thursday: Monday is 4 January.
+      await ScheduleRepository(database).create(title: 'Team B Cleaning',
+          startAt: DateTime(2027, 1, 4, 9), endAt: DateTime(2027, 1, 4, 12));
+      final monday = await ask("What's on my calendar on Monday?");
+      expect(monday.assistantText,
+          'On Monday you have Team B Cleaning from 9 AM to 12 PM.');
+      final tuesday = await ask('And Tuesday?');
+      expect(tuesday.assistantText, 'Your calendar is clear on Tuesday.');
+      expect(modelCalls, 0);
+    });
+
+    test('guarded permission denial is audited and never means empty', () async {
+      await agent.settings.setAutonomyLevel(AutonomyLevel.guarded);
+      await agent.settings.setPermissionEnabled('schedule.read', false);
+      final result = await ask('What is next on my calendar?');
+      expect(result.assistantText, contains('access is off'));
+      expect((await ToolCallRepository(database).recent()).single.status, 'rejected');
+      expect(credentialsRead, 0);
+      expect(session.canCorrect, isFalse);
+    });
+
+    test('other requests use the original pipeline exactly once', () async {
+      final result = await ask('What is my next event and email Sam');
+      expect(result.assistantText, contains('API key'));
+      expect((await agent.chat.recent()), hasLength(2));
+      expect(credentialsRead, greaterThan(0));
+      expect(await ToolCallRepository(database).recent(), isEmpty);
+    });
+  });
 
   test('email digest: actions complete AND the rundown is returned',
       () async {
@@ -704,5 +863,105 @@ void main() {
     final after = await ReminderRepository(database).listAll();
     expect(after.single.status, 'Canceled');
     expect(result.assistantText, 'Canceled your Stretch reminder.');
+  });
+
+  // Seen with the real router and model: two task lookups (this week, and
+  // the overdue ones), then a draft that announced a list and gave none.
+  // The policy wanted no rewrite, so that draft went out as the answer.
+  test('a draft that lists nothing does not stand in for the task listing',
+      () async {
+    final tasks = TaskRepository(database);
+    final now = DateTime.now();
+    await tasks.create(title: 'Book the car service',
+        dueAt: now.add(const Duration(days: 2)));
+    await tasks.create(title: 'Send the Dawson invoice',
+        dueAt: now.subtract(const Duration(days: 3)));
+    var loopCalls = 0;
+    var writerCalls = 0;
+    final mockHttp = MockClient((request) async {
+      final body = (jsonDecode(request.body) as Map).cast<String, Object?>();
+      if (isSynthesisCall(body) || isRepairCall(body)) {
+        writerCalls++;
+        return textReply('{"message": "written", "included_outputs": []}');
+      }
+      if (isRouterCall(body)) {
+        return textReply(jsonEncode({
+          'domains': ['tasks'],
+          'actions': ['list_tasks'],
+          'response_outputs': ['task_list'],
+          'requires_confirmation': false,
+          'requires_synthesis': false,
+        }));
+      }
+      loopCalls++;
+      return switch (loopCalls) {
+        1 => toolUseReply('toolu_1', 'list_tasks', {'open_only': true}),
+        2 => toolUseReply('toolu_2', 'list_tasks', {'overdue_only': true}),
+        _ => textReply("Here's what you have."),
+      };
+    });
+    final result = await orchestratorWith(mockHttp)
+        .run('What tasks do I have this week? And include the overdue ones');
+    expect(result.toolsUsed, ['list_tasks', 'list_tasks']);
+    expect(result.assistantText, contains('Send the Dawson invoice'));
+    expect(result.assistantText, contains('Book the car service'));
+    expect(result.assistantText, contains('overdue'));
+    expect(writerCalls, 0, reason: 'written in code, not by the writer');
+  });
+
+  // A listing that ends with an offer, then "Yes": the router has to see
+  // the question to know what the yes agrees to.
+  test('"yes" to a listing\'s offer reaches the router with the offer',
+      () async {
+    final tasks = TaskRepository(database);
+    final now = DateTime.now();
+    final late = await tasks.create(title: 'Send the Dawson invoice',
+        dueAt: now.subtract(const Duration(days: 3)));
+    final tomorrow = DateTime(now.year, now.month, now.day + 1, 9);
+    var phase = 1;
+    var loopCalls = 0;
+    final routerPrompts = <String>[];
+    final mockHttp = MockClient((request) async {
+      final body = (jsonDecode(request.body) as Map).cast<String, Object?>();
+      if (isSynthesisCall(body) || isRepairCall(body)) {
+        return textReply('{"message": "written", "included_outputs": []}');
+      }
+      if (isRouterCall(body)) {
+        routerPrompts.add(userPromptOf(body));
+        return textReply(jsonEncode({
+          'domains': ['tasks'],
+          'actions': [phase == 1 ? 'list_tasks' : 'update_task'],
+          'response_outputs':
+              phase == 1 ? ['task_list'] : ['confirmation'],
+          'requires_confirmation': false,
+          'requires_synthesis': false,
+        }));
+      }
+      loopCalls++;
+      if (phase == 1) {
+        return loopCalls == 1
+            ? toolUseReply('toolu_1', 'list_tasks', {'open_only': true})
+            : textReply('Here you go.');
+      }
+      return loopCalls == 1
+          ? toolUseReply('toolu_2', 'update_task',
+              {'id': late.id, 'due_at': tomorrow.toIso8601String()})
+          : textReply('Moved it to tomorrow.');
+    });
+    final orchestrator = orchestratorWith(mockHttp);
+
+    final listing = await orchestrator.run('What tasks do I have?');
+    expect(listing.assistantText,
+        endsWith('Want me to move the overdue one to tomorrow?'));
+
+    phase = 2;
+    loopCalls = 0;
+    await orchestrator.run('Yes');
+    expect(routerPrompts, hasLength(2));
+    expect(routerPrompts[1], contains('previous_assistant_message'));
+    expect(routerPrompts[1],
+        contains('Want me to move the overdue one to tomorrow?'));
+    final moved = (await tasks.list()).single;
+    expect(moved.dueAt, tomorrow);
   });
 }

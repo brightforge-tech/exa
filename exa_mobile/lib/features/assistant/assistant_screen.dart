@@ -10,8 +10,13 @@ import '../../agent/services/tool_labels.dart';
 import '../../data/models/chat_message.dart';
 import '../../services/files/file_service.dart';
 import '../../services/messaging/messaging_bridge.dart';
+import '../../services/voice/barge_in_playback.dart';
+import '../../services/voice/native_listening.dart';
 import '../../services/voice/speech_output.dart';
+import '../../services/voice/speech_profile.dart';
 import '../../services/voice/utterance_listener.dart';
+import '../../services/voice/voice_preferences.dart';
+import '../../services/voice/voice_servers.dart';
 import '../../services/voice/wake_phrase.dart';
 import '../../shared/chat_timestamp.dart';
 import '../../shared/providers.dart';
@@ -88,10 +93,18 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
   /// the voice message already does (silence retries, the send timer)
   /// applies unchanged.
   bool _conversationMode = false;
+  VoiceServers? _servers;
+  VoiceTurn? _turn;
+  BargeInPlayback? _playback;
+
+  /// The phone's own recogniser for a conversation, when the model is
+  /// installed: the microphone stays open, so the user can talk over Exa.
+  NativeListening? _native;
+  SpeechProfile _profile = const SpeechProfile();
 
   /// Hears each conversation turn to its real end: the recogniser stops at
   /// the first short pause, which cut people off mid-sentence.
-  late final UtteranceListener _utterances =
+  late UtteranceListener _utterances =
       UtteranceListener(SpeechToTextPort(_speech));
 
   /// True while [_utterances] owns the recogniser, so the engine's own
@@ -108,29 +121,79 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
 
   Future<void> _startConversation() async {
     if (_conversationMode) return;
-    if (!await _ensureSpeechReady()) return;
     if (_listening) await _stopListening();
-    // The recogniser needs the microphone "Hey Exa" is holding.
-    await const ExaVoice().pauseWakeWord();
+    // Takes the microphone from "Hey Exa" without closing it; without the
+    // model (or the permission), Android's recogniser as before.
+    final native = await NativeListening.open();
+    if (!mounted) {
+      await native?.close();
+      return;
+    }
+    if (native == null) {
+      if (!await _ensureSpeechReady()) return;
+      // The recogniser needs the microphone "Hey Exa" is holding.
+      await const ExaVoice().pauseWakeWord();
+    }
+    _servers = await VoicePreferences.read();
+    _profile = await SpeechProfile.read();
+    final localRecognizer =
+        native == null && await const ExaVoice().hasLocalRecognizer();
+    if (!mounted) {
+      await native?.close();
+      await const ExaVoice().resumeWakeWord();
+      return;
+    }
+    unawaited(_servers?.warmUp());
+    final speech = ref.read(speechOutputProvider);
+    if (native != null) {
+      _native = native;
+      _utterances = UtteranceListener(native);
+      _playback = BargeInPlayback(native, speech);
+    } else {
+      _utterances = UtteranceListener(SpeechToTextPort(_speech));
+      if (localRecognizer) {
+        _playback = BargeInPlayback(
+            SpeechToTextPort(_speech, onDevice: true), speech);
+      }
+    }
     setState(() => _conversationMode = true);
     await _conversationTurn();
   }
 
   /// Listens for one whole turn, puts it in the composer as it is heard,
   /// and sends it. Nothing said at all ends the conversation.
-  Future<void> _conversationTurn() async {
+  Future<void> _conversationTurn({String? initial}) async {
     if (!_conversationMode || !mounted || _conversationListening) return;
     _speechBase = _inputController.text.trim();
     _conversationListening = true;
+    final servers = _servers;
+    _turn = servers == null ? null : VoiceTurn(servers.reply);
     setState(() => _listening = true);
-    final heard = await _utterances.listen(onWords: (words) {
-      if (!mounted) return;
-      final text = _withSpeech(words);
-      _inputController.value = TextEditingValue(
-        text: text,
-        selection: TextSelection.collapsed(offset: text.length),
-      );
-    });
+    final heard = await _utterances.listen(
+      needsMoreTime: _profile.needsMoreTime,
+      initial: initial,
+      onStablePartial: (words) {
+        if (mounted && _pending.isEmpty) _turn?.prepare(_withSpeech(words));
+      },
+      finalSilence: _native != null
+          ? const Duration(milliseconds: 500)
+          : _servers == null
+              ? null
+              : const Duration(milliseconds: 750),
+      fastFinal: (words) =>
+          mounted &&
+          _pending.isEmpty &&
+          ((_turn?.prepare(_withSpeech(words)) ?? false) ||
+              ref.read(chatControllerProvider.notifier).isScheduleRead(_withSpeech(words))),
+      onWords: (words) {
+        if (!mounted) return;
+        final text = _withSpeech(words);
+        _inputController.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+      },
+    );
     _conversationListening = false;
     if (mounted) setState(() => _listening = false);
     if (!_conversationMode || !mounted) return;
@@ -138,13 +201,28 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
       await _endConversation();
       return;
     }
+    // Preserve typed text and any edits made after the last partial result.
+    if (_inputController.text == _withSpeech(heard)) {
+      final text = _withSpeech(_profile.interpret(heard));
+      _inputController.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+    }
     await _send();
   }
 
   Future<void> _endConversation({String? farewell}) async {
     if (!_conversationMode && farewell == null) return;
     _conversationMode = false;
+    _servers = null;
+    _turn = null;
+    _playback?.cancel();
+    _playback = null;
     _utterances.cancel();
+    final native = _native;
+    _native = null;
+    await native?.close();
     if (_listening) await _stopListening();
     final voice = ref.read(speechOutputProvider);
     await voice.stop();
@@ -156,7 +234,27 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
   /// Reads Exa's reply aloud and, in a conversation, opens the microphone
   /// again once it has finished speaking.
   Future<void> _replyAloud(String text) async {
-    await ref.read(speechOutputProvider).speak(text);
+    final playback = _playback;
+    if (playback == null) {
+      await ref.read(speechOutputProvider).speak(text);
+    } else {
+      final cut = await playback.play(text, allowSchedule: false);
+      if (!mounted || !_conversationMode) return;
+      switch (cut?.kind) {
+        case InterruptKind.stop:
+          await _endConversation();
+          return;
+        case InterruptKind.request || InterruptKind.correction:
+          // Talked over: what they said so far starts the next turn.
+          await _conversationTurn(initial: cut!.text);
+          return;
+        case InterruptKind.pause:
+          break;
+        case null:
+          // Played out: the last words still in the recogniser are Exa's.
+          _native?.discard();
+      }
+    }
     if (!mounted || !_conversationMode) return;
     await _conversationTurn();
   }
@@ -226,7 +324,10 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
     _wantListening = false;
     _voiceMessageMode = false;
     _voiceSendTimer?.cancel();
+    _utterances.cancel();
     _conversationMode = false;
+    _playback?.cancel();
+    unawaited(_native?.close());
     ref.read(speechOutputProvider).stop();
     _speech.stop();
     _speech.cancel();
@@ -465,11 +566,19 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
     final attachments = List<Attachment>.from(_pending);
     setState(() => _pending.clear());
 
+    final turn = _turn;
     final result = await ref.read(chatControllerProvider.notifier).send(
           text,
           attachments: attachments,
-          onConfirm: _confirmToolCall,
+          voiceReply: _conversationMode ? turn?.reply : null,
+          onConfirm: (tool, input) {
+            if (!mounted || (turn != null && turn != _turn)) {
+              return Future.value(false);
+            }
+            return _confirmToolCall(tool, input);
+          },
         );
+    if (!mounted || (turn != null && turn != _turn)) return;
     // The turn may have changed today's items (new task/reminder/event, a
     // digested email), so refresh the panel.
     ref.invalidate(todayDashboardProvider);

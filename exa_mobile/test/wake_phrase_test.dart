@@ -35,7 +35,7 @@ void main() {
     final kotlin = File('packages/exa_voice/android/src/main/kotlin/'
             'com/brightforge/exa/voice/WakeWordService.kt')
         .readAsStringSync();
-    final block = RegExp(r'DEFAULT_KEYWORDS =([\s\S]*?)\n\n')
+    final block = RegExp(r'DEFAULT_KEYWORDS =([\s\S]*?)\r?\n\r?\n')
         .firstMatch(kotlin)!
         .group(1)!;
     final native = [
@@ -57,5 +57,43 @@ void main() {
     expect(WakePhrase.forPhrase('').error, isNotNull);
     expect(WakePhrase.forPhrase('one two three four five six').error,
         contains('five words'));
+  });
+
+  // Learned from the user's voice: what the wake model heard them say.
+  test('pronunciations learned from the user are kept with the phrase', () {
+    final built = WakePhrase.forPhrase('Hey Exa', learned: [
+      '▁HE Y ▁A X A',
+      '▁HE Y ▁EX HA',
+      '▁HE Y ▁A X A', // a repeat
+      '▁HE Y ▁EX A', // already one of the phrase's own lines
+      '▁A ▁ X', // two letters: wakes on ordinary speech
+      'HEY EXA', // not word pieces
+      '▁HE Y ▁EX A @DECOY_X', // a tag smuggled in
+    ]).value!;
+    final lines = built.keywords.split('/');
+    expect(WakePhrase.learnedFrom(built.keywords),
+        ['▁HE Y ▁A X A', '▁HE Y ▁EX HA']);
+    // Wake lines before decoys, and the spelled ones untouched.
+    expect(lines.first, '▁HE Y ▁EX A @WAKE_HEY_EXA');
+    expect(lines.last, startsWith('▁EX A M @DECOY'));
+    expect(lines.where((l) => l.contains('@WAKE_LEARNED_')), hasLength(2));
+    // Rebuilt from what was stored, nothing changes.
+    expect(
+        WakePhrase.forPhrase('Hey Exa',
+                learned: WakePhrase.learnedFrom(built.keywords))
+            .value!
+            .keywords,
+        built.keywords);
+    // A new phrase starts afresh.
+    expect(WakePhrase.learnedFrom(
+            WakePhrase.forPhrase('Hello Exa').value!.keywords),
+        isEmpty);
+  });
+
+  test('only the newest learned pronunciations are kept', () {
+    final many = [for (var i = 0; i < 9; i++) '▁HE Y ▁EX ${'ABCDEFGHI'[i]} A'];
+    final learned = WakePhrase.learnedFrom(
+        WakePhrase.forPhrase('Hey Exa', learned: many).value!.keywords);
+    expect(learned, many.sublist(9 - WakePhrase.maxLearned));
   });
 }

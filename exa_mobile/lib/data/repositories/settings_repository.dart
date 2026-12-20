@@ -107,6 +107,17 @@ class SettingsRepository {
   Future<void> setLocalVision(bool enabled) =>
       setValue(aiLocalVisionKey, enabled ? 'true' : 'false');
 
+  static const aiAdaptiveThinkingKey = 'ai_adaptive_thinking';
+
+  /// Whether each step of a turn asks a reasoning model for only as much
+  /// thinking as it needs (see `ThinkingLevels`). On unless turned off: off
+  /// leaves every call at the server's default.
+  Future<bool> isAdaptiveThinkingEnabled() async =>
+      await getValue(aiAdaptiveThinkingKey) != 'false';
+
+  Future<void> setAdaptiveThinking(bool enabled) =>
+      setValue(aiAdaptiveThinkingKey, enabled ? 'true' : 'false');
+
   /// The `--ctx-size` the user's server was started with.
   Future<int> getLocalContextTokens() async {
     final raw = await getValue(aiLocalContextKey);

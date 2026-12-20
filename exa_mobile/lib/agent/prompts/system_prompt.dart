@@ -2,6 +2,7 @@ import 'package:intl/intl.dart';
 
 import '../../data/models/agent_datetime_label.dart';
 import '../security/content_trust.dart';
+import 'response_voice.dart';
 
 /// Builds the agent's system prompt: identity, operating rules and the
 /// user-approved behavior memory.
@@ -64,13 +65,17 @@ String buildSystemPrompt({
         'weekday you worked out yourself: saying "Tuesday" for a reminder '
         'stored on Thursday makes the confirmation and the Reminders screen '
         'contradict each other.')
+    ..writeln('- Tool results say how far a date is from now ("..._relative": '
+        '"tomorrow", "3 months ago") and whether a task is overdue '
+        '("overdue": true). Use those; never work out from the dates '
+        'yourself whether something is past, overdue or soon.')
     ..writeln('- After completing actions, confirm briefly and concretely '
-        '(what, when). Keep responses short - this is a phone screen.')
+        '(what, when).')
     ..writeln('- Your closing answer is read by the person using the app, '
-        'often as written. Use plain everyday words and plain text: short '
-        'lines and "- " bullets, no headings, bold or tables. Never name a '
-        'tool, a function or a field - say what you looked at and what you '
-        'found.')
+        'often as written, and may be spoken aloud. Use plain everyday '
+        'words. Never name a tool, a function or a field - say what you '
+        'looked at and what you found.')
+    ..writeln(ResponseVoice.spoken.trim())
     ..writeln('- When the user asks to SEE something (schedule, tasks, '
         'a custom view), use open_screen, or create_dynamic_screen for '
         'custom views (it saves the screen to their menu and opens it '
@@ -271,6 +276,30 @@ const _turnContextEnd = 'End of context';
 /// the system prompt and the tool definitions, so that those stay a prefix
 /// a server can reuse. It is never stored with the message: a replayed turn
 /// is replayed as the user wrote it.
+/// The whole prompt for small talk: a turn the fast model is all but sure
+/// needs no tool ("thank you", "good morning"). No tools, rules for them,
+/// feature catalogue or memory - about 300 tokens instead of the 3,000-token
+/// main prompt plus a turn context several times that, which a local server
+/// otherwise reads from scratch for a one-line reply.
+String buildSmallTalkPrompt({DateTime? now}) {
+  final at = now ?? DateTime.now();
+  return [
+    'You are Exa, a personal assistant that lives inside a mobile app and '
+        'manages the user\'s tasks, reminders, schedule and messages.',
+    'This message is conversation - thanks, a greeting, a passing remark. '
+        'Reply warmly and briefly, in one or two sentences, as yourself. You '
+        'have no tools in this reply: do not say you did, checked or changed '
+        'anything. If they do want something done, invite them to say what.',
+    'It is ${DateFormat('EEEE, MMMM d, y').format(at)}, '
+        '${DateFormat('HH:mm').format(at)}.',
+    ResponseVoice.spoken.trim(),
+  ].join('\n\n');
+}
+
+/// How much recent conversation small talk sees: enough to know what
+/// "thanks" is thanks for.
+const smallTalkHistoryTokens = 600;
+
 String buildTurnContext({
   String intelligenceContext = '',
   String featuresContext = '',

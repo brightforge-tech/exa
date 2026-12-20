@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../agent/orchestrator/agent_orchestrator.dart';
+import '../../agent/orchestrator/local_schedule.dart';
 import '../../data/models/chat_message.dart';
 import '../../services/files/file_service.dart';
 import '../../shared/providers.dart';
@@ -37,6 +38,9 @@ class ChatController extends StateNotifier<ChatState> {
   }
 
   final Ref _ref;
+  final _schedule = ScheduleSession();
+
+  bool isScheduleRead(String text) => _schedule.preview(text) != null;
 
   Future<void> _load() async {
     final messages =
@@ -60,6 +64,7 @@ class ChatController extends StateNotifier<ChatState> {
     String text, {
     List<Attachment> attachments = const [],
     ConfirmToolCall? onConfirm,
+    Future<String?> Function(String)? voiceReply,
   }) async {
     final trimmed = text.trim();
     // Allow an empty message when files are attached ("analyze this").
@@ -85,6 +90,8 @@ class ChatController extends StateNotifier<ChatState> {
       final orchestrator = _ref.read(agentOrchestratorProvider);
       final result = await orchestrator.run(
         trimmed,
+        scheduleSession: _schedule,
+        voiceReply: voiceReply,
         attachments: attachments,
         onConfirm: onConfirm,
         // Stream assistant text into the live bubble as it arrives.
@@ -109,6 +116,7 @@ class ChatController extends StateNotifier<ChatState> {
   }
 
   Future<void> clearHistory() async {
+    _schedule.reset();
     await _ref.read(chatRepositoryProvider).clear();
     await _load();
   }

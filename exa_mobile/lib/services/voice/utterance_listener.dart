@@ -15,9 +15,10 @@ abstract class RecognizerPort {
 }
 
 class SpeechToTextPort implements RecognizerPort {
-  SpeechToTextPort(this._stt);
+  SpeechToTextPort(this._stt, {this.onDevice = false});
 
   final SpeechToText _stt;
+  final bool onDevice;
 
   @override
   bool get isListening => _stt.isListening;
@@ -27,6 +28,7 @@ class SpeechToTextPort implements RecognizerPort {
       _stt.listen(
         onResult: (r) => onWords(r.recognizedWords, r.finalResult),
         listenOptions: SpeechListenOptions(
+          onDevice: onDevice,
           partialResults: true,
           listenMode: ListenMode.dictation,
           // As long as the engine allows: ending the turn is decided here,
@@ -76,14 +78,25 @@ class UtteranceListener {
 
   /// Listens until the user has finished, and returns what they said - or
   /// null when they said nothing. [onWords] sees the text as it grows.
-  Future<String?> listen({void Function(String text)? onWords}) async {
+  /// [initial] is what they already said - the words that interrupted Exa -
+  /// and the turn carries on from it if they keep talking.
+  Future<String?> listen({
+    String? initial,
+    void Function(String text)? onWords,
+    void Function(String text)? onStablePartial,
+    bool Function(String text)? fastFinal,
+    bool Function(String text)? needsMoreTime,
+    Duration? finalSilence,
+    Duration? noSpeechFor,
+  }) async {
     _cancelled = false;
     final done = Completer<String?>();
     _done = done;
-    var banked = '';
+    var banked = initial?.trim() ?? '';
     var current = '';
     var restarting = false;
     Timer? quiet;
+    Timer? stable;
     Timer? poll;
     Timer? ceiling;
 
@@ -98,9 +111,20 @@ class UtteranceListener {
       done.complete(heard.isEmpty ? null : heard);
     }
 
-    void armQuiet() {
+    void armQuiet({bool isFinal = false}) {
       quiet?.cancel();
-      quiet = Timer(text().trim().isEmpty ? noSpeech : endSilence, finish);
+      final words = text().trim();
+      // Keep the full pause budget for partial and unfinished phrases,
+      // even when the recognizer has marked a segment final.
+      var delay = endSilence;
+      if (words.isEmpty) {
+        delay = noSpeechFor ?? noSpeech;
+      } else if (isFinal && needsMoreTime?.call(words) != true) {
+        delay = fastFinal?.call(words) == true
+            ? const Duration(milliseconds: 200)
+            : finalSilence ?? endSilence;
+      }
+      quiet = Timer(delay, finish);
     }
 
     void onResult(String words, bool isFinal) {
@@ -113,8 +137,14 @@ class UtteranceListener {
         current = '';
       }
       if (changed || isFinal) {
+        stable?.cancel();
+        if (!isFinal && onStablePartial != null && current.isNotEmpty) {
+          stable = Timer(const Duration(milliseconds: 150), () {
+            if (!done.isCompleted) onStablePartial(text());
+          });
+        }
         onWords?.call(text());
-        armQuiet();
+        if (!done.isCompleted) armQuiet(isFinal: isFinal);
       }
     }
 
@@ -126,7 +156,7 @@ class UtteranceListener {
       }
     }
 
-    armQuiet();
+    armQuiet(isFinal: banked.isNotEmpty);
     ceiling = Timer(maxLength, finish);
     await startSession();
     poll = Timer.periodic(pollEvery, (_) async {
@@ -144,6 +174,7 @@ class UtteranceListener {
 
     final heard = await done.future;
     // Also reached through [cancel], which completes without [finish].
+    stable?.cancel();
     quiet?.cancel();
     poll.cancel();
     ceiling.cancel();

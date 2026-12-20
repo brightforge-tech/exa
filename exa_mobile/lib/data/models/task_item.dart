@@ -145,6 +145,11 @@ class TaskItem {
         if (dueAt != null) 'due_at': dueAt!.toIso8601String(),
         // Quote this, don't re-derive the weekday - see [agentDateTimeLabel].
         if (dueAt != null) 'due_at_label': agentDateTimeLabel(dueAt!),
+        // Said outright, as the app's own overdue list decides it: left to
+        // compare dates, the model called tasks due in September "not
+        // overdue" in December.
+        if (isOverdue) 'overdue': true,
+        if (dueAt != null) 'due_at_relative': agentRelativeLabel(dueAt!),
         // When it was finished, so "what did I get done today?" is a lookup.
         // Without it a completed task carries only its due date, and the
         // model cannot tell this morning's work from last month's.

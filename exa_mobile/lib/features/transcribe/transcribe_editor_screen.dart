@@ -9,6 +9,7 @@ import '../tasks/tasks_screen.dart';
 import 'dictation_controller.dart';
 import 'task_review_sheet.dart';
 import 'transcript_analysis.dart';
+import '../../services/ai_client/model_calls.dart';
 
 /// A standalone live-transcription document. Press Record to dictate (the
 /// recognizer runs continuously and appends, not replaces), edit the text by
@@ -161,9 +162,14 @@ class _TranscribeEditorScreenState
     AiSession? session;
     try {
       session = await openAiSession(ref);
-      final response = await session.client.createMessage(
-        apiKey: session.apiKey,
-        model: session.model,
+      final client = session.client;
+      final apiKey = session.apiKey;
+      final model = session.model;
+      final response = await ModelCalls.run(
+          ModelCall.transcriptSummary,
+          () => client.createMessage(
+        apiKey: apiKey,
+        model: model,
         system: 'You summarize a transcript into clear, concise notes. Plain '
             'text only, no markdown headings. Start with a one-line gist, then '
             '3-6 bullet key points, then any action items. Be faithful to the '
@@ -175,7 +181,7 @@ class _TranscribeEditorScreenState
           },
         ],
         maxTokens: 1024,
-      );
+      ));
       final summary = response.text.trim();
       if (mounted) {
         setState(() =>

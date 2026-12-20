@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../agent/models/tool_execution_record.dart';
 import '../../agent/orchestrator/agent_orchestrator.dart';
+import '../../agent/orchestrator/local_schedule.dart';
 import '../../agent/security/capability_policy.dart';
 import '../../data/models/chat_message.dart';
 import '../../services/files/file_service.dart';
@@ -66,6 +67,7 @@ class OverlayChatController extends StateNotifier<OverlayChatState> {
   }
 
   final Ref _ref;
+  final _schedule = ScheduleSession();
 
   /// Narrows every turn this controller runs. Set to
   /// [CapabilityPolicy.lockScreen] by the shell when this engine is hosted
@@ -107,6 +109,7 @@ class OverlayChatController extends StateNotifier<OverlayChatState> {
       final orchestrator = _ref.read(overlayOrchestratorProvider);
       final result = await orchestrator.run(
         trimmed,
+        scheduleSession: _schedule,
         attachments: attachments,
         userMeta: userMeta,
         requireVision: requireVision,

@@ -191,12 +191,23 @@ abstract class OpenAiCompatibleClient implements AiClient {
     // a configuration error the user can fix, and must not be reported as a
     // network failure.
     final headers = buildHeaders(apiKey);
+    final cancel = AiCancelToken.current;
+    cancel?.check();
     http.Response response;
     try {
-      response = await httpClient
-          .post(chatCompletionsUri, headers: headers, body: jsonEncode(body))
+      // Abortable, so a replaced turn stops using the server at once instead
+      // of holding it until its answer is written.
+      final request = http.AbortableRequest('POST', chatCompletionsUri,
+          abortTrigger: cancel?.whenCancelled)
+        ..headers.addAll(headers)
+        ..body = jsonEncode(body);
+      response = await http.Response.fromStream(
+              await httpClient.send(request))
           .timeout(requestTimeout);
+    } on http.RequestAbortedException {
+      throw const AiCancelledException();
     } catch (e) {
+      if (cancel?.isCancelled ?? false) throw const AiCancelledException();
       throw AiException(unreachableMessage(e));
     }
 
@@ -246,14 +257,20 @@ abstract class OpenAiCompatibleClient implements AiClient {
     required Map<String, Object?> body,
     void Function(String delta)? onText,
   }) async {
-    final request = http.Request('POST', chatCompletionsUri)
+    final cancel = AiCancelToken.current;
+    cancel?.check();
+    final request = http.AbortableRequest('POST', chatCompletionsUri,
+        abortTrigger: cancel?.whenCancelled)
       ..headers.addAll(buildHeaders(apiKey))
       ..body = jsonEncode(body);
 
     http.StreamedResponse response;
     try {
       response = await httpClient.send(request).timeout(requestTimeout);
+    } on http.RequestAbortedException {
+      throw const AiCancelledException();
     } catch (e) {
+      if (cancel?.isCancelled ?? false) throw const AiCancelledException();
       throw AiException(unreachableMessage(e));
     }
 

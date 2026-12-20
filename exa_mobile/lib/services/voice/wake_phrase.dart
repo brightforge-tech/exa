@@ -28,7 +28,11 @@ class WakePhrase {
   static const defaultPhrase = 'Hey Exa';
 
   /// Builds the keywords for [phrase], or explains why it cannot be used.
-  static ({WakePhrase? value, String? error}) forPhrase(String phrase) {
+  ///
+  /// [learned] are keyword lines heard from the user's own voice
+  /// ([learnedFrom]); they are kept alongside the spelled ones.
+  static ({WakePhrase? value, String? error}) forPhrase(String phrase,
+      {List<String> learned = const []}) {
     final words = normalize(phrase);
     if (words.isEmpty) return (value: null, error: 'Type a phrase.');
     if (words.length < 2) {
@@ -67,6 +71,19 @@ class WakePhrase {
       }
       lines.add('${pieces.join(' ')} @WAKE_${variant.join('_')}');
     }
+    // The user's own pronunciations: what the model heard when they said
+    // it. Only plain word pieces, and never a copy of a line already there.
+    final usable = <String>[];
+    for (final line in learned.map((l) => l.trim())) {
+      if (!_pieces.hasMatch(line) || usable.contains(line)) continue;
+      // Two letters ("▁A ▁ X") turn up in ordinary speech too often.
+      if (line.replaceAll(RegExp(r"[^A-Z]"), '').length < 3) continue;
+      if (lines.any((l) => l.startsWith('$line @'))) continue;
+      usable.add(line);
+    }
+    for (final line in usable.reversed.take(maxLearned).toList().reversed) {
+      lines.add('$line @$learnedTag${lines.length}');
+    }
     if (words.contains('EXA')) {
       for (final decoy in const [
         ['HEY', 'ALEXA'],
@@ -83,6 +100,20 @@ class WakePhrase {
     );
   }
 
+  /// Marks a keyword line learned from the user's voice.
+  static const learnedTag = 'WAKE_LEARNED_';
+
+  /// Most learned lines kept; the newest win.
+  static const maxLearned = 6;
+
+  static final _pieces = RegExp(r"^▁[A-Z']*( (▁[A-Z']*|[A-Z']+)){2,8}$");
+
+  /// The learned lines in stored [keywords].
+  static List<String> learnedFrom(String? keywords) => [
+        for (final line in (keywords ?? '').split('/'))
+          if (line.contains('@$learnedTag')) line.split(' @').first.trim(),
+      ];
+
   /// Re-prepares the stored phrase when this build would prepare it
   /// differently - a phrase saved before an update gets that update's
   /// variants and decoys. Only writes (and so restarts the listener) when
@@ -92,7 +123,8 @@ class WakePhrase {
       final status = await voice.status();
       final stored = status.wakeKeywords;
       if (stored == null) return; // the built-in default, already current
-      final built = forPhrase(status.wakePhrase).value;
+      final built =
+          forPhrase(status.wakePhrase, learned: learnedFrom(stored)).value;
       if (built == null || built.keywords == stored) return;
       await voice.configureWakeWord(
           phrase: built.phrase, keywords: built.keywords);

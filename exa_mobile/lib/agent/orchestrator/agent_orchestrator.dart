@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../../data/repositories/agent_activity_repository.dart';
@@ -70,9 +71,11 @@ import '../tools/tool_view.dart';
 import 'agent_intelligence.dart';
 import 'domain_router.dart';
 import 'fast_router.dart';
+import 'local_schedule.dart';
 import 'route_cache.dart';
 import 'execution_path.dart';
 import 'turn_frame.dart';
+import '../../services/ai_client/model_calls.dart';
 
 /// Asked of the UI when a tool marked `requiresConfirmation` is about to run.
 typedef ConfirmToolCall = Future<bool> Function(
@@ -329,6 +332,8 @@ class AgentOrchestrator {
   /// the model (see `BrainIdleCheck`).
   Future<AgentTurnResult> run(
     String userText, {
+    ScheduleSession? scheduleSession,
+    Future<String?> Function(String)? voiceReply,
     List<Attachment> attachments = const [],
     ConfirmToolCall? onConfirm,
     void Function(String delta)? onDelta,
@@ -357,6 +362,8 @@ class AgentOrchestrator {
     try {
       return await _runTurn(
         userText,
+        scheduleSession: scheduleSession,
+        voiceReply: voiceReply,
         attachments: attachments,
         onConfirm: onConfirm,
         onDelta: onDelta,
@@ -416,7 +423,10 @@ class AgentOrchestrator {
         (key == null || key.isEmpty)) {
       return null;
     }
-    final response = await activeClient.createMessage(
+    ModelCalls.adaptive = await settings.isAdaptiveThinkingEnabled();
+    final response = await ModelCalls.run(
+        ModelCall.proactiveThinking,
+        () => activeClient.createMessage(
       apiKey: key,
       model: model,
       system: system,
@@ -424,12 +434,14 @@ class AgentOrchestrator {
         {'role': 'user', 'content': prompt},
       ],
       maxTokens: maxTokens + OpenAiCompatibleClient.headroomOf(activeClient),
-    );
+    ));
     return response;
   }
 
   Future<AgentTurnResult> _runTurn(
     String userText, {
+    ScheduleSession? scheduleSession,
+    Future<String?> Function(String)? voiceReply,
     List<Attachment> attachments = const [],
     ConfirmToolCall? onConfirm,
     void Function(String delta)? onDelta,
@@ -481,6 +493,36 @@ class AgentOrchestrator {
         ...?userMeta,
       };
       await chat.append('user', userText, meta: meta.isEmpty ? null : meta);
+    }
+
+    final next = scheduleSession?.consume(userText);
+    if (next != null &&
+        !isUnattended && !isIsolated && jobId == null && workflowName == null &&
+        persistUserMessage && attachments.isEmpty && !requireVision &&
+        behaviorSurface == BehaviorSurface.chat) {
+      return _answerSchedule(
+        userText, next, scheduleSession!,
+        capabilities: CapabilityContext(
+          policy: policy ?? CapabilityPolicy.readOnly,
+          autonomy: autonomy,
+          externalContentTracker: externalContent,
+        ),
+        behaviors: skipBehaviors ? const [] : behaviorSnapshot,
+        assistantMeta: assistantMeta,
+      );
+    }
+
+    // A handoff continues this same turn with the original user text.
+    // Voice output never becomes a tool request, approval or user message.
+    if (voiceReply != null && policy == null && !isUnattended && !isIsolated &&
+        persistUserMessage && attachments.isEmpty && !requireVision &&
+        jobId == null && workflowName == null && behaviorSurface == BehaviorSurface.chat) {
+      final quick = await voiceReply(userText);
+      if (quick != null && quick.trim().isNotEmpty) {
+        final delivered = await _deliver(quick,
+            meta: {...?assistantMeta, 'source': 'voice_conversation'});
+        return AgentTurnResult(assistantText: delivered);
+      }
     }
 
     final provider = await settings.getAiProvider();
@@ -564,6 +606,8 @@ class AgentOrchestrator {
     final past = history.isEmpty || !persistUserMessage
         ? history
         : history.sublist(0, history.length - 1);
+    // What the fast model said about this turn (small talk, needs care).
+    var turnHints = TurnHints.none;
 
     // Intelligence pre-stage: seed skills, load the active entity context
     // and known skill names for the router. Every intelligence call is
@@ -648,21 +692,102 @@ class AgentOrchestrator {
         // Asked at the same time as the main router, so it costs the turn
         // nothing when it is the faster of the two. Not for isolated runs:
         // those are routed once and cached.
-        final fastPick = isIsolated ? null : fastRouter?.pick(userText);
-        final attempt = await domainRouter.routeWithReply(
-          client: activeClient,
-          apiKey: effectiveKey,
-          model: model,
-          context: routingContext,
-          // One line per tool instead of full schemas: the router picks the
-          // exact tools, and only those get their real schema in the action
-          // call. Domains remain the fallback when it names none.
-          toolCatalog: exactToolLoading ? registry.catalog : const [],
-          roomToThink: routeKey != null,
+        // The quick questions first: the fast model answers one request at
+        // a time, and small talk is decided on these alone.
+        // In order - tools, careful, then the group - so the one small talk
+        // waits on is never queued behind the slow group question.
+        final picks = isIsolated ? null : fastRouter?.startAll(userText);
+        final quietPick = picks?.quiet;
+        final speedPick = picks?.speed;
+        final fastPick = picks?.route;
+        // Its own token, so small talk can stop it without stopping the turn.
+        final routerToken = AiCancelToken.child(AiCancelToken.current);
+        // Started once, at the start of the turn (see
+        // [FastRouter.smallTalkGrace] for why it is no longer held back).
+        Future<({DomainRoutingResult? result, String? reply})>? attemptFuture;
+        Future<({DomainRoutingResult? result, String? reply})> startRouter() =>
+            attemptFuture ??= AiCancelToken.run(
+          routerToken,
+          () => domainRouter.routeWithReply(
+            client: activeClient,
+            apiKey: effectiveKey,
+            model: model,
+            context: routingContext,
+            // One line per tool instead of full schemas: the router picks the
+            // exact tools, and only those get their real schema in the action
+            // call. Domains remain the fallback when it names none.
+            toolCatalog: exactToolLoading ? registry.catalog : const [],
+            roomToThink: routeKey != null,
+          ),
         );
+        // Small talk needs no router: when the fast model is sure of that
+        // before the router has answered (or within a short grace after),
+        // the turn goes on without it and the router is stopped. The router
+        // is not held back for that answer: it starts now, beside it. A
+        // later answer changes nothing - waiting for it would cost every
+        // turn that is not small talk. Anything else uses the router as
+        // before - the fast model agrees with it too rarely to stand in
+        // more widely.
+        FastRoute? early;
+        if (quietPick != null && attachments.isEmpty) {
+          final routed = startRouter().then<FastRoute?>(
+            (_) => Future<FastRoute?>.delayed(
+                FastRouter.smallTalkGrace, () => null),
+            onError: (Object _) => null,
+          );
+          try {
+            early = await Future.any<FastRoute?>([
+              quietPick.then<FastRoute?>((pick) => pick,
+                  onError: (Object _) => null),
+              routed,
+            ]).timeout(FastRouter.smallTalkWait);
+          } on TimeoutException {
+            early = null;
+          }
+        }
+        final earlyHints =
+            TurnHints.from(early,
+                lastAssistant: _lastAssistantText(past), message: userText);
+        if (early != null && earlyHints.smallTalk) {
+          final started = attemptFuture;
+          if (started != null) {
+            routerToken.cancel();
+            unawaited(started.then((_) {}, onError: (Object _) {}));
+          }
+          routing = FastRouter.smallTalkRouting;
+          routeSource = 'small_talk';
+          turnHints = earlyHints;
+          unawaited(fastRouter!.recordHints(early, earlyHints, userText));
+        } else {
+        final attempt = await startRouter();
         routing = attempt.result;
+        FastRoute? route;
         if (fastPick != null) {
-          routing = await _withFastRoute(routing, fastPick);
+          final picked = await _withFastRoute(routing, fastPick);
+          routing = picked.routing;
+          route = picked.fast;
+        }
+        // By now the quick answers are in, or not coming: the server
+        // answered them before the group question.
+        // The early answer has "tools" only; the full one adds "careful".
+        FastRoute? speed;
+        if (speedPick != null) {
+          try {
+            speed = await speedPick.timeout(const Duration(milliseconds: 300));
+          } on TimeoutException {
+            speed = null;
+          }
+        }
+        speed ??= early;
+        if (speed != null) {
+          turnHints = TurnHints.from(speed,
+              route: route,
+              lastAssistant: _lastAssistantText(past),
+              message: userText);
+          if (attachments.isNotEmpty) {
+            turnHints = TurnHints(careful: turnHints.careful);
+          }
+          unawaited(fastRouter!.recordHints(speed, turnHints, userText));
         }
         if (routeKey != null) {
           final reply = attempt.reply;
@@ -676,6 +801,7 @@ class AgentOrchestrator {
               // Not being able to remember that must not cost the turn.
             }
           }
+        }
         }
       }
       if (routeKey != null && routing != null) routeKeyToSettle = routeKey;
@@ -817,6 +943,7 @@ class AgentOrchestrator {
     // How much machinery this turn needs. Decided from evidence about the
     // request - never from asking the model how hard it thinks it is, which
     // would let it choose its own supervision.
+    ModelCalls.adaptive = await settings.isAdaptiveThinkingEnabled();
     final pathDecision = _pathPlanner.decide(
       frame: frame,
       contract: contract,
@@ -1101,7 +1228,12 @@ class AgentOrchestrator {
         skillMatch != null &&
         skillMatch.confidence >= SkillMatcher.autoThreshold &&
         matchedSkill.mode == SkillExecutionMode.deterministic &&
-        matchedSkill.steps.isNotEmpty;
+        matchedSkill.steps.isNotEmpty &&
+        // A workflow job runs the workflow it names; anything said aloud
+        // runs fixed steps only when they answer the whole of it.
+        (skillMatch.matchSource == 'scheduled_workflow' ||
+            skillMatch.matchSource == 'explicit_command' ||
+            SkillMatcher.coversRequest(matchedSkill, userText));
 
     // Stage 4b tools list for the open loop. Recomputed per call so domains
     // added by expand_tools appear on the next step.
@@ -1254,22 +1386,41 @@ class AgentOrchestrator {
         ));
       }
       modelCalls++;
-      final request = onDelta == null
-          ? activeClient.createMessage(
-              apiKey: effectiveKey,
-              model: model,
-              system: system,
-              messages: messages,
-              tools: tools,
-            )
-          : activeClient.streamMessage(
-              apiKey: effectiveKey,
-              model: model,
-              system: system,
-              messages: messages,
-              tools: tools,
-              onText: onDelta,
-            );
+      final step = ModelCalls.toolStep(
+        escalated: pathDecision.isEscalated,
+        domains: activeDomains,
+        smallTalk: turnHints.smallTalk,
+        careful: turnHints.careful,
+        firstStep: modelCalls == 1,
+      );
+      // Small talk is answered, not acted on: offered tools, the model
+      // reached for one on "thank you" (resolve_follow_up, 12 s).
+      final small = step == ModelCall.smallTalk;
+      final stepTools = small ? null : tools;
+      // Small talk gets its own short prompt and only the last few
+      // messages: the full prompt and turn context are what made a "thank
+      // you" take 6 s on a local server (see [buildSmallTalkPrompt]).
+      final stepSystem = small ? buildSmallTalkPrompt() : system;
+      final stepMessages = small ? _smallTalkMessages(past, userText) : messages;
+      final request = ModelCalls.run(
+        step,
+        () => onDelta == null
+            ? activeClient.createMessage(
+                apiKey: effectiveKey,
+                model: model,
+                system: stepSystem,
+                messages: stepMessages,
+                tools: stepTools,
+              )
+            : activeClient.streamMessage(
+                apiKey: effectiveKey,
+                model: model,
+                system: stepSystem,
+                messages: stepMessages,
+                tools: stepTools,
+                onText: onDelta,
+              ),
+      );
       // The provider's own count is the only ground truth about its
       // tokenizer available here. Recording it is what turns a fixed guess
       // into a measured per-model factor.
@@ -1816,7 +1967,12 @@ class AgentOrchestrator {
       // correct. Only used when the rendered message covers everything the
       // contract asked for - otherwise the model still writes it.
       String? deterministicRender;
-      if (needsSynthesis && !blockedOnAmbiguity) {
+      RenderedResponse? pendingListing;
+      // A listing of the user's own rows is written in code even when the
+      // policy would send the draft as it is: drafts were seen to announce a
+      // list and give none ("Here's what you have."), or to leave out the
+      // overdue tasks the user had just asked for.
+      if ((needsSynthesis || userActionToolCalls > 0) && !blockedOnAmbiguity) {
         // The `containsAll` check below would decline an ambiguity-blocked
         // turn today, since no renderer produces `followUpQuestion`. That is
         // not a guarantee: `analyze_snippet` already declares that output, so
@@ -1830,17 +1986,31 @@ class AgentOrchestrator {
         if (rendered != null &&
             !pathDecision.isEscalated &&
             rendered.includedOutputs.containsAll(contract.requiredOutputs)) {
-          final validation = const OutputValidator()
-              .validate(rendered.message, behaviorPlan.validators);
-          text = validation.wasRepairedLocally
-              ? validation.repairedText!
-              : rendered.message;
-          synthesized = SynthesizedResponse(
-            message: text,
-            includedOutputs: rendered.includedOutputs,
-          );
-          deterministicRender = rendered.kind;
-          needsSynthesis = false;
+          final listing =
+              DeterministicRenderer.listingKinds.contains(rendered.kind);
+          // A draft stands only if it names every row the listing reads
+          // out: that one was written with the rows in front of it and can
+          // say what matters about them. It then replaces only the rewrite
+          // call (below).
+          final draftLower = draftText.toLowerCase();
+          final draftCovers = draftText.trim().isNotEmpty &&
+              rendered.named
+                  .every((t) => draftLower.contains(t.toLowerCase()));
+          if (listing && draftCovers) {
+            if (needsSynthesis) pendingListing = rendered;
+          } else if (needsSynthesis || listing) {
+            final validation = const OutputValidator()
+                .validate(rendered.message, behaviorPlan.validators);
+            text = validation.wasRepairedLocally
+                ? validation.repairedText!
+                : rendered.message;
+            synthesized = SynthesizedResponse(
+              message: text,
+              includedOutputs: rendered.includedOutputs,
+            );
+            deterministicRender = rendered.kind;
+            needsSynthesis = false;
+          }
         }
       }
 
@@ -1850,7 +2020,63 @@ class AgentOrchestrator {
       // from a trimmed copy of the same results (see [DraftDelivery]).
       var draftDelivered = false;
       String? draftRewrittenBecause;
-      if (needsSynthesis && !blockedOnAmbiguity && userActionToolCalls > 0) {
+      // The soft objection the fast model overruled, if any.
+      String? draftKeptOver;
+
+      // The rewrite, built once and started at most once: early, beside
+      // System One's draft check, or when the turn reaches it below. Started
+      // early it is cancelled if the draft is kept, so the check no longer
+      // adds its wait to a turn that is rewritten anyway.
+      final evidencePack = evidence.pack(maxChars: budget.evidenceChars);
+      final rewriteToken = AiCancelToken.child(AiCancelToken.current);
+      Future<SynthesizedResponse>? rewriteStarted;
+      Future<SynthesizedResponse> startRewrite() {
+        if (!synthesisStopwatch.isRunning) synthesisStopwatch.start();
+        return rewriteStarted ??= AiCancelToken.run(
+          rewriteToken,
+          () => ModelCalls.run<SynthesizedResponse>(
+            ModelCall.writeReply,
+            () => _synthesizer.synthesize(
+              client: activeClient,
+              apiKey: effectiveKey,
+              model: model,
+              contract: contract,
+              report: report,
+              draftResponse: draftText,
+              behaviorBlock: behaviorPlan.synthesisBlock,
+              evidencePack: evidencePack,
+              responseTokenBudget: frame.responseTokenBudget,
+            ),
+          ),
+        );
+      }
+
+      // A draft written without the lookup the router planned - the model
+      // knew the answer, or only asked for more tools - went straight to the
+      // rewrite, which was told the lookup was "not done" and that what is
+      // not in the evidence is unknown, and so replaced a right answer with
+      // "I couldn't". It now gets the same check as any other draft, but
+      // only when the lookup was for general information (the web) and the
+      // draft claims to have done nothing: an unread answer about the
+      // user's own tasks or mail can only be right by luck.
+      final answeredWithoutLookup = claimedWithoutActing &&
+          !blockedOnAmbiguity &&
+          !isIsolated &&
+          fastRouter != null &&
+          DraftDelivery.answersInWords(
+            draft: draftText,
+            request: userText,
+            turnContext: turnContext,
+            contract: contract,
+            toolNames: [for (final tool in registry.all) tool.name],
+            generalLookupTools: {
+              for (final tool in registry.all)
+                if (registry.domainOf(tool.name) == ToolDomains.web) tool.name,
+            },
+          );
+      if (needsSynthesis &&
+          !blockedOnAmbiguity &&
+          (userActionToolCalls > 0 || answeredWithoutLookup)) {
         draftRewrittenBecause = _draftDelivery.reasonToRewrite(
           draft: draftText,
           request: userText,
@@ -1861,6 +2087,25 @@ class AgentOrchestrator {
           turnContext: turnContext,
           escalated: pathDecision.isEscalated,
         );
+        // A soft objection only: the fast model may say the draft already
+        // answers. The rule checks below still run on it.
+        final soft = draftRewrittenBecause;
+        if (soft != null &&
+            FastRouter.softRewriteReasons.contains(soft) &&
+            !isIsolated &&
+            fastRouter != null) {
+          final verdict = fastRouter!.draftAnswers(
+              request: userText, draft: draftText, reason: soft);
+          // The rewrite starts now, not after the check: if the draft is
+          // not kept it is already under way, and if it is kept it is
+          // stopped below. Errors surface where it is awaited.
+          unawaited(startRewrite().then((_) {}, onError: (Object _) {}));
+          final p = await verdict;
+          if (p != null && p >= FastRouter.draftCompleteAt) {
+            draftRewrittenBecause = null;
+            draftKeptOver = soft;
+          }
+        }
         if (draftRewrittenBecause == null) {
           final validation = const OutputValidator()
               .validate(draftText, behaviorPlan.validators);
@@ -1876,23 +2121,44 @@ class AgentOrchestrator {
         }
       }
 
-      if (needsSynthesis) {
-        synthesisStopwatch.start();
-        // Built once: the rewrite and any repair of it work from the same
-        // findings.
-        final evidencePack = evidence.pack(maxChars: budget.evidenceChars);
-        try {
-          synthesized = await _synthesizer.synthesize(
-            client: activeClient,
-            apiKey: effectiveKey,
-            model: model,
-            contract: contract,
-            report: report,
-            draftResponse: draftText,
-            behaviorBlock: behaviorPlan.synthesisBlock,
-            evidencePack: evidencePack,
-            responseTokenBudget: frame.responseTokenBudget,
+      // The draft could not be sent as it was: a listing written in code
+      // from the same rows replaces the rewrite call.
+      // Only when the draft fell short in its wording: one rejected because
+      // work is missing or something failed needs the writer to say so.
+      final listing = pendingListing;
+      if (needsSynthesis &&
+          listing != null &&
+          const {'too_short', 'not_prose', 'names_a_tool', 'breaks_a_rule'}
+              .contains(draftRewrittenBecause)) {
+        final validation = const OutputValidator()
+            .validate(listing.message, behaviorPlan.validators);
+        if (validation.failures.isEmpty) {
+          text = validation.wasRepairedLocally
+              ? validation.repairedText!
+              : listing.message;
+          synthesized = SynthesizedResponse(
+            message: text,
+            includedOutputs: listing.includedOutputs,
           );
+          deterministicRender = listing.kind;
+          needsSynthesis = false;
+        }
+      }
+
+      // A rewrite started beside the draft check is not needed after all:
+      // the draft (or a listing written in code) is what the user reads.
+      if (!needsSynthesis && rewriteStarted != null) {
+        rewriteToken.cancel();
+        synthesisStopwatch
+          ..stop()
+          ..reset();
+      }
+
+      if (needsSynthesis) {
+        // The rewrite and any repair of it work from the same findings
+        // ([evidencePack], built above).
+        try {
+          synthesized = await startRewrite();
           synthesisPerformed = true;
 
           // An empty rewrite is the rewrite failing, not a message to
@@ -1984,12 +2250,17 @@ class AgentOrchestrator {
               if (outputFailures.isNotEmpty) 'breaks_a_rule',
               if (relevance.requiresRepair) 'off_topic',
             }.toList();
+            // Read before the closure below, which must not capture
+            // `synthesized`: it is reassigned after the repair.
+            final original = synthesized;
             try {
-              final repaired = (await _repairer.repairFromVerification(
+              final repaired = (await ModelCalls.run(
+                  ModelCall.repairReply,
+                  () => _repairer.repairFromVerification(
                 client: activeClient,
                 apiKey: effectiveKey,
                 model: model,
-                originalResponse: synthesized,
+                originalResponse: original,
                 contract: contract,
                 report: report,
                 verification: verification,
@@ -2005,7 +2276,7 @@ class AgentOrchestrator {
                         'was executed, a warning, or a next step; drop the '
                         'rest.',
                 ],
-              ))
+              )))
                   // What the first message covered, the corrected one
                   // still covers, whether or not it says so again.
                   .coveringAlso(synthesized.includedOutputs);
@@ -2232,6 +2503,11 @@ class AgentOrchestrator {
         rejectedClaims: rejectedClaims,
         draftDelivered: draftDelivered,
         draftRewrittenBecause: draftRewrittenBecause,
+        draftKeptOver: draftKeptOver,
+        fastHints: [
+          if (turnHints.smallTalk) 'small_talk',
+          if (turnHints.careful) 'careful',
+        ],
         toolSchemaTokens: registry.estimatedTokensFor(currentTools()),
         modelCalls: modelCalls,
         executionPath: pathDecision.path.wireName,
@@ -2340,7 +2616,12 @@ class AgentOrchestrator {
         servedMessageIds: servedMessageIds.toList(),
         servedEmailIds: servedEmailIds.toList(),
       );
+    } on AiCancelledException {
+      return _replaced(toolsUsed, records, turnId);
     } on ClaudeApiException catch (e) {
+      if (AiCancelToken.current?.isCancelled ?? false) {
+        return _replaced(toolsUsed, records, turnId);
+      }
       final text = _friendlyApiError(
         e,
         sentImageToLocalServer: attachments.any((a) => a.kind == 'image') &&
@@ -2354,6 +2635,11 @@ class AgentOrchestrator {
           executionRecords: records,
           agentTurnId: turnId);
     } catch (e) {
+      // A replaced turn whose request was cut off mid-stream fails here
+      // with whatever the broken stream threw: not an error to report.
+      if (AiCancelToken.current?.isCancelled ?? false) {
+        return _replaced(toolsUsed, records, turnId);
+      }
       // Anything else (DB error, encoding bug, plugin failure) must still
       // land in the chat - a silent hang looks like the agent is broken.
       final text = 'Something went wrong on my side: $e';
@@ -2367,6 +2653,86 @@ class AgentOrchestrator {
     } finally {
       registry.clearStagedAttachments();
     }
+  }
+
+  /// What the assistant said last in [past], or null.
+  static String? _lastAssistantText(List<ChatMessage> past) {
+    for (final m in past.reversed) {
+      if (m.role == 'assistant') return m.content;
+    }
+    return null;
+  }
+
+  /// A turn stopped because the user's newer words replaced it: nothing is
+  /// said or saved for it - the newer turn answers.
+  AgentTurnResult _replaced(List<String> toolsUsed,
+          List<ToolExecutionRecord> records, String turnId) =>
+      AgentTurnResult(
+          assistantText: '',
+          toolsUsed: toolsUsed,
+          executionRecords: records,
+          agentTurnId: turnId);
+
+  /// Resolve an exact read before touching provider configuration. The
+  /// caller has already persisted the user row and owns the activity claim.
+  Future<AgentTurnResult> _answerSchedule(
+    String userText,
+    NextSchedule request,
+    ScheduleSession session, {
+    required CapabilityContext capabilities,
+    List<AgentBehavior>? behaviors,
+    Map<String, Object?>? assistantMeta,
+  }) async {
+    final watch = Stopwatch()..start();
+    final turnId = AgentId.turn();
+    final now = clock.now();
+    final input = request.arguments(now);
+    const tool = 'list_schedule';
+    final result = await registry.execute(tool, input,
+        agentTurnId: turnId, capabilities: capabilities);
+    final record = buildExecutionRecord(
+      registry: registry,
+      agentTurnId: turnId,
+      toolUseId: '$turnId-schedule',
+      toolName: tool,
+      input: input,
+      result: result,
+      denied: result.wasDenied,
+      isControlPlane: false,
+      startedAt: now,
+    );
+    final answer = result.success ? request.render(result.data, now) : null;
+    final plan = await _behaviorCompiler.compile(
+      domains: const {ToolDomains.calendar},
+      snapshot: behaviors,
+    );
+    final failure = result.error?.contains('schedule.read') == true
+        ? 'Schedule access is off. Enable it in Settings > Agent permissions.'
+        : 'I couldn’t read your saved schedule.';
+    final checked = _gateway.apply(answer?.text ?? failure,
+        constraints: plan.validators, evidence: jsonEncode(result.data));
+    final ok = answer != null && checked.isClean;
+    final text = checked.isClean
+        ? checked.text
+        : 'I couldn’t format the schedule answer with your current rules.';
+    final eventId = answer?.eventId;
+    await chat.append('assistant', text, meta: {
+      ...?assistantMeta,
+      'tools_used': [tool],
+      'routed_domains': [ToolDomains.calendar],
+      if (ok && eventId != null) 'active_entities': {'event_id': eventId},
+      'local_schedule_ms': watch.elapsedMilliseconds,
+      'agent_turn_id': turnId,
+      if (plan.trace.decisions.isNotEmpty) 'behaviors': plan.trace.toJson(),
+    });
+    if (ok) session.answered(request);
+    return AgentTurnResult(
+      assistantText: text,
+      agentTurnId: turnId,
+      toolsUsed: const [tool],
+      executionRecords: [record],
+      report: _reportBuilder.build(originalRequest: userText, records: [record]),
+    );
   }
 
   /// Delivers one assistant message: through the gateway, then into chat.
@@ -2585,7 +2951,7 @@ class AgentOrchestrator {
         ..writeln()
         ..writeln('Recently discussed items, most relevant first (use these '
             'to resolve references like "it", "him", or "the second one"; '
-            'source_id is the id to pass to tools). For consequential '
+            'id is the id to pass to tools). For consequential '
             'actions, never guess between similarly named items - ask:')
         ..writeln(jsonEncode(activeEntities.toSummaries()));
     }
@@ -2692,6 +3058,22 @@ class AgentOrchestrator {
   /// document text - degrading to text notes when the provider can't see a
   /// given block type. A voice note never contributes anything but text: its
   /// note, plus the words transcribed from it (see [_addVoiceNote]).
+  /// The recent conversation and [userText], for [buildSmallTalkPrompt].
+  List<Map<String, Object?>> _smallTalkMessages(
+      List<ChatMessage> past, String userText) {
+    final recent =
+        HistoryBudget.fit(
+        _historyToApiMessages(past), smallTalkHistoryTokens,
+        keepRecent: 2);
+    while (recent.isNotEmpty && recent.first['role'] != 'user') {
+      recent.removeAt(0);
+    }
+    return [
+      ...recent,
+      {'role': 'user', 'content': userText},
+    ];
+  }
+
   Future<Map<String, Object?>> _buildUserTurn(
     String userText,
     List<Attachment> attachments,
@@ -2911,7 +3293,7 @@ class AgentOrchestrator {
   /// the client's whole timeout when the main router failed (there is then
   /// nothing better to wait for). A pick that arrives later is still
   /// recorded, so agreement is measured on every turn.
-  Future<DomainRoutingResult?> _withFastRoute(
+  Future<({DomainRoutingResult? routing, FastRoute? fast})> _withFastRoute(
       DomainRoutingResult? routing, Future<FastRoute?> fastPick) async {
     final router = fastRouter!;
     final routerAnswer = routing;
@@ -2929,9 +3311,9 @@ class AgentOrchestrator {
               use: FastRouteUse.observed);
         }
       }));
-      return routing;
+      return (routing: routing, fast: null);
     }
-    if (fast == null) return routing;
+    if (fast == null) return (routing: routing, fast: null);
     final applied = FastRouter.apply(
       routing: routing,
       fast: fast,
@@ -2942,7 +3324,7 @@ class AgentOrchestrator {
     );
     unawaited(
         router.record(routerAnswer: routerAnswer, fast: fast, use: applied.use));
-    return applied.routing;
+    return (routing: applied.routing, fast: fast);
   }
 
   /// Definition of the synthetic `expand_tools` meta-tool, exposed only when
@@ -3074,8 +3456,19 @@ class AgentOrchestrator {
     List<String> lexicon = const [],
   }) {
     String? previousUserMessage;
+    String? previousAssistantMessage;
     Map<String, Object?>? lastAssistantMeta;
     for (final message in history.reversed) {
+      if (previousAssistantMessage == null &&
+          previousUserMessage == null &&
+          message.role == 'assistant' &&
+          message.content.trim().isNotEmpty) {
+        // The end, where a question offering the next step is.
+        final text = message.content.trim();
+        previousAssistantMessage = text.length > 400
+            ? '...${text.substring(text.length - 400)}'
+            : text;
+      }
       if (previousUserMessage == null && message.role == 'user') {
         previousUserMessage = _clip(message.content, 200);
       }
@@ -3104,6 +3497,7 @@ class AgentOrchestrator {
     return RoutingContext(
       currentMessage: userText,
       previousUserMessage: previousUserMessage,
+      previousAssistantMessage: previousAssistantMessage,
       previousDomains: previousDomains,
       previousToolsUsed: previousTools,
       activeEntities: activeEntities,
@@ -3152,6 +3546,8 @@ class AgentOrchestrator {
         }
       }
     }
+    // A replaced turn starts no new action.
+    AiCancelToken.current?.check();
     final result = await registry.execute(toolName, input,
         idempotencyKey: idempotencyKey,
         agentTurnId: agentTurnId,

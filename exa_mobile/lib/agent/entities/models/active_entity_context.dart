@@ -30,8 +30,12 @@ class ActiveEntityContext {
           {
             'type': entity.entityType.wireName,
             'name': entity.displayName,
-            'id': entity.entityId,
-            if (entity.externalId != null) 'source_id': entity.externalId,
+            // The id a tool takes. The graph's own id is kept apart under
+            // another name: offered both as "id" and "source_id", the
+            // model passed the graph's to update_task and every call
+            // failed.
+            'id': entity.externalId ?? entity.entityId,
+            if (entity.externalId != null) 'entity_id': entity.entityId,
             if (entity.position != null) 'position': entity.position,
           },
       ];

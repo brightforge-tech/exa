@@ -9,6 +9,7 @@ import '../../services/ai_client/openai_compatible_client.dart';
 import '../models/agent_ids.dart';
 import '../models/turn_contract.dart';
 import '../tools/tool_domains.dart';
+import '../../services/ai_client/model_calls.dart';
 
 /// Structured context the router sees, so follow-ups like "now delete it"
 /// resolve against what the previous turn touched instead of raw chat lines.
@@ -16,6 +17,7 @@ class RoutingContext {
   const RoutingContext({
     required this.currentMessage,
     this.previousUserMessage,
+    this.previousAssistantMessage,
     this.previousDomains = const {},
     this.previousToolsUsed = const [],
     this.activeEntities = const {},
@@ -26,6 +28,12 @@ class RoutingContext {
 
   final String currentMessage;
   final String? previousUserMessage;
+
+  /// What Exa said last, its end kept when long: the question a bare "yes"
+  /// answers is there ("Want me to move the overdue ones to tomorrow?").
+  /// Without it the router saw only the request before, and routed "yes"
+  /// as that request again.
+  final String? previousAssistantMessage;
   final Set<String> previousDomains;
   final List<String> previousToolsUsed;
 
@@ -50,6 +58,8 @@ class RoutingContext {
         'current_message': currentMessage,
         if (previousUserMessage != null)
           'previous_user_message': previousUserMessage,
+        if (previousAssistantMessage != null)
+          'previous_assistant_message': previousAssistantMessage,
         if (previousDomains.isNotEmpty)
           'previous_domains': previousDomains.toList(),
         if (previousToolsUsed.isNotEmpty)
@@ -352,6 +362,14 @@ Request: "go through my new email and pull out anything I need to do"
         ..writeln('Conversation context (for follow-ups like "delete it"):')
         ..writeln(jsonEncode(contextJson))
         ..writeln();
+      if (context.previousAssistantMessage != null) {
+        prompt
+          ..writeln('When the request is a short answer - "yes", "sure", '
+              '"no", "do it" - it answers the question at the end of '
+              'previous_assistant_message: route to what that question '
+              'offered, using the ids in recent_entities.')
+          ..writeln();
+      }
     }
     prompt
       ..writeln("The user's request:")
@@ -403,7 +421,9 @@ Request: "go through my new email and pull out anything I need to do"
     try {
       // A fixed-shape answer needs no deliberation, and on a local
       // reasoning model the deliberation was all the call ever produced.
-      final request = client is OpenAiCompatibleClient
+      final request = ModelCalls.run(
+          ModelCall.route,
+          () => client is OpenAiCompatibleClient
           ? client.createMessage(
               apiKey: apiKey,
               model: model,
@@ -418,7 +438,7 @@ Request: "go through my new email and pull out anything I need to do"
               system: _system,
               messages: messages,
               maxTokens: maxTokens,
-            );
+            ));
       final response = await request.timeout(
           roomToThink && routeTimeout < slowProviderTimeout * 2
               ? routeTimeout * 2

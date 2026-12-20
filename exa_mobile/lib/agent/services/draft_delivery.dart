@@ -109,6 +109,76 @@ class DraftDelivery {
         !_markup.hasMatch(text);
   }
 
+  /// Words a draft uses to say something was done. A draft written without
+  /// any tool running must use none of them: there is no record a claim of
+  /// doing could be held to.
+  static final _doneWords = RegExp(
+      r"\b(created|added|scheduled|set up|booked|sent|emailed|texted|"
+      r"messaged|opened|saved|stored|updated|changed|edited|deleted|"
+      r"removed|cancell?ed|moved|marked|enabled|disabled|turned (?:on|off)|"
+      r"started|stopped|reminded|archived|forwarded|replied|called|"
+      r"installed|connected|completed|done)\b"
+      r"|\bi(?:'ve| have|'ll| will)? set\b|\bis now (?:open|on|off|set)\b");
+
+  /// Whether [draft] - written by a turn that ran no tool although the
+  /// router planned one - may be offered to the draft check rather than
+  /// rewritten unseen.
+  ///
+  /// Only an answer in words to a request for general information: every
+  /// planned action still open must either be carried out by the writing
+  /// itself or need only [generalLookupTools] (the public web), which a
+  /// model can stand in for from what it knows. A lookup of the user's own
+  /// data that never ran cannot be stood in for, and is never offered. The
+  /// draft must claim to have done nothing, name no tool, and state no date
+  /// the request and its context do not contain - the checks a draft with
+  /// no records behind it would otherwise skip.
+  static bool answersInWords({
+    required String draft,
+    required String request,
+    required CompletionContract contract,
+    required Iterable<String> toolNames,
+    required Set<String> generalLookupTools,
+    String turnContext = '',
+  }) {
+    if (!isProse(draft)) return false;
+    final lower = draft.toLowerCase();
+    if (_doneWords.hasMatch(lower)) return false;
+    final known = toolNames.toSet();
+    var open = 0;
+    // Every required action counts, whatever its status: with no tool run,
+    // the resolver marks each one "completed" (answered in conversation),
+    // which is the very claim this check exists to weigh.
+    for (final action in contract.actions) {
+      if (!action.required) continue;
+      if (action.status == ContractItemStatus.cancelled ||
+          action.status == ContractItemStatus.failed) {
+        return false;
+      }
+      open++;
+      final expected = ContractActionResolver.expectedToolsFor(action, known);
+      if (expected.isEmpty) {
+        if (!_isCarriedOutByWriting(action)) return false;
+        continue;
+      }
+      // Matching by name puts the user's own-data `search` beside
+      // `web_search` for any "search the web": only a web tool counts, and
+      // anything else it could need besides that generic search refuses.
+      if (!expected.any(generalLookupTools.contains)) return false;
+      final other = expected.difference(generalLookupTools)..remove('search');
+      if (other.isNotEmpty) return false;
+    }
+    if (open == 0) return false;
+    for (final name in known) {
+      if (name.contains('_') && lower.contains(name.toLowerCase())) {
+        return false;
+      }
+    }
+    return DateConsistency.unsupportedDates(
+      message: draft,
+      evidence: '$request\n$turnContext',
+    ).isEmpty;
+  }
+
   /// Changes a draft may report in its own words, once code has checked
   /// that it names each one. A create or a send leaves a record that says
   /// exactly what was made or sent; the draft is held to that record.

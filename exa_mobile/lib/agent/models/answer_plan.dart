@@ -72,28 +72,29 @@ class AnswerPlan {
   /// message — a small model that filled in the structure and then
   /// truncated its prose still has a complete answer here.
   String render({int maxBullets = 6}) {
-    final buffer = StringBuffer();
-    if (directAnswer.trim().isNotEmpty) {
-      buffer.writeln(directAnswer.trim());
-    }
-    void section(String heading, List<String> items) {
-      if (items.isEmpty) return;
-      if (buffer.isNotEmpty) buffer.writeln();
-      buffer.writeln(heading);
-      for (final item in items.take(maxBullets)) {
-        buffer.writeln('- $item');
-      }
+    // Written to be heard as well as read: sentences, not labelled lists.
+    String said(List<String> items) {
+      final kept = [
+        for (final item in items.take(maxBullets))
+          if (item.trim().isNotEmpty) item.trim(),
+      ];
+      final ends = [
+        for (final item in kept)
+          '.!?'.contains(item[item.length - 1]) ? item : '$item.',
+      ];
+      return ends.join(' ');
     }
 
-    section('Done:', completedActions);
-    section('Worth knowing:', importantFindings);
-    section('Warnings:', warnings);
-    section('Still open:', unresolvedItems);
-    if (suggestedNextAction != null &&
-        suggestedNextAction!.trim().isNotEmpty) {
-      if (buffer.isNotEmpty) buffer.writeln();
-      buffer.writeln('Next: ${suggestedNextAction!.trim()}');
-    }
-    return buffer.toString().trim();
+    final parts = <String>[
+      if (directAnswer.trim().isNotEmpty) directAnswer.trim(),
+      if (completedActions.isNotEmpty) said(completedActions),
+      if (importantFindings.isNotEmpty) said(importantFindings),
+      if (warnings.isNotEmpty) 'One thing to watch: ${said(warnings)}',
+      if (unresolvedItems.isNotEmpty) 'Still open: ${said(unresolvedItems)}',
+      if (suggestedNextAction != null &&
+          suggestedNextAction!.trim().isNotEmpty)
+        suggestedNextAction!.trim(),
+    ];
+    return parts.join('\n\n').trim();
   }
 }

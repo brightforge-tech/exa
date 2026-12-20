@@ -51,6 +51,8 @@ class AgentTurnDiagnostics {
     this.rejectedClaims = const [],
     this.draftDelivered = false,
     this.draftRewrittenBecause,
+    this.draftKeptOver,
+    this.fastHints = const [],
     this.memoriesCited = 0,
     this.memoriesSuppressed = 0,
     this.untrustedContentBlocks = 0,
@@ -202,6 +204,13 @@ class AgentTurnDiagnostics {
   /// Why a draft that was considered for that was rewritten after all.
   final String? draftRewrittenBecause;
 
+  /// A soft objection to the draft that System One overruled ("it already
+  /// answers"), so the draft was sent without a rewrite.
+  final String? draftKeptOver;
+
+  /// The System One hints the turn used: `small_talk`, `careful`.
+  final List<String> fastHints;
+
   /// True when the turn could not establish what the user meant, so it was
   /// restricted to reads and owed them a question instead of an action.
   ///
@@ -231,6 +240,8 @@ class AgentTurnDiagnostics {
         if (rejectedClaims.isNotEmpty) 'rejected_claims': rejectedClaims,
         if (draftRewrittenBecause != null)
           'draft_rewritten_because': draftRewrittenBecause,
+        if (draftKeptOver != null) 'draft_kept_over': draftKeptOver,
+        if (fastHints.isNotEmpty) 'fast_hints': fastHints,
         'routed_domains': routedDomains.toList(),
         'planned_actions': plannedActions,
         'required_outputs':

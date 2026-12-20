@@ -5,11 +5,20 @@ import 'package:flutter/material.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 import '../../agent/orchestrator/agent_orchestrator.dart';
+import '../../agent/models/tool_execution_record.dart';
+import '../../agent/orchestrator/local_schedule.dart';
 import '../../agent/security/capability_policy.dart';
 import '../../agent/services/tool_labels.dart';
+import '../../data/repositories/agent_activity_repository.dart';
 import '../../data/repositories/chat_repository.dart';
+import '../../services/ai_client/ai_client.dart';
+import '../../services/voice/barge_in_playback.dart';
+import '../../services/voice/native_listening.dart';
 import '../../services/voice/speech_output.dart';
+import '../../services/voice/speech_profile.dart';
 import '../../services/voice/utterance_listener.dart';
+import '../../services/voice/voice_preferences.dart';
+import '../../services/voice/voice_servers.dart';
 import '../../shared/theme/exa_theme.dart';
 import '../../shared/widgets/exa_orb.dart';
 
@@ -23,6 +32,10 @@ class VoiceLine {
 }
 
 /// Phrases that end the session rather than go to Exa.
+/// Joins what was said while Exa worked onto the request it was working on.
+const whileWorking = '(Said while you were working on that - a correction, '
+    'an addition or a new request in its place:) ';
+
 final voiceSessionEnd = RegExp(
   r"^(ok(ay)?[, ]+)?(stop|stop listening|goodbye|bye|bye exa|good ?night|"
   r"that'?s all|that is all|end (the )?conversation|thanks?,? that'?s all|"
@@ -30,11 +43,80 @@ final voiceSessionEnd = RegExp(
   caseSensitive: false,
 );
 
+enum WhileThinking { ignore, cancel, amend, replace }
+
+/// What the user said while Exa was working on their request: listening
+/// noises and "wait" change nothing, "never mind" drops it, "stop" or
+/// "goodbye" ends the session, and anything else - a correction ("no,
+/// Flo"), an addition ("and tell Caleb too") or a new request - is folded
+/// into the original for the AI to read as one.
+WhileThinking speechWhileThinking(String said) {
+  final words = said
+      .toLowerCase()
+      .replaceAll(RegExp(r"[^a-z0-9' ]+"), ' ')
+      .trim()
+      .replaceAll(RegExp(r'\s+'), ' ');
+  if (words.isEmpty) return WhileThinking.ignore;
+  const ignore = {
+    'yes', 'yeah', 'yep', 'ok', 'okay', 'sure', 'right', 'mm', 'mhm', 'mm hm',
+    'uh huh', 'hmm', 'uh', 'um', 'thanks', 'thank you', 'cool', 'great',
+    'wait', 'hold on', 'hang on', 'one second', 'hey exa', 'exa',
+  };
+  if (ignore.contains(words)) return WhileThinking.ignore;
+  if (RegExp(r"^(cancel|cancel that|cancel it|never ?mind|forget it|"
+          r"forget that|don't|do not|scratch that)$")
+      .hasMatch(words)) {
+    return WhileThinking.cancel;
+  }
+  // "Stop" or "goodbye" ends the session, in the loop that hears it next.
+  if (voiceSessionEnd.hasMatch(said.trim())) return WhileThinking.replace;
+  // A correction, an addition or a change of mind: the AI reads it with
+  // the original request and works out which.
+  return WhileThinking.amend;
+}
+
+/// The session's reading of a [FastRouter.speechQuestion] answer.
+WhileThinking? whileThinkingFrom(String? choice) => switch (choice) {
+      'addition' => WhileThinking.amend,
+      'new_request' => WhileThinking.replace,
+      'cancel' => WhileThinking.cancel,
+      'acknowledgement' || 'not_for_assistant' => WhileThinking.ignore,
+      _ => null,
+    };
+
+enum AnnouncementReply { decline, accept, turn }
+
+/// The answer to "Want to talk about it?" after an announcement: a short
+/// no ends it, a short yes opens the floor, and anything else is already
+/// what the user wants to say. When the announcement itself asked a
+/// question ([asked]), yes and no answer that question instead.
+AnnouncementReply announcementReply(String heard, {required bool asked}) {
+  // "Not now", "maybe later", "stop": the same words that dismiss it while
+  // it is being read out.
+  final dismissed = BargeInPlayback.classify(heard, '',
+          isFinal: true, allowSchedule: false, announcement: true)?.kind ==
+      InterruptKind.stop;
+  if (dismissed) return AnnouncementReply.decline;
+  final words = heard.trim().split(RegExp(r'\s+'));
+  final answer = words.length <= 3 ? spokenYesNo(heard) : null;
+  // A plain no ends it even after a question ("Is there anything you want
+  // me to change?" - "No."): sent on as a turn it cost ten seconds and a
+  // reply. A yes, or anything more, answers the question Exa asked.
+  if (asked) {
+    return answer == false ? AnnouncementReply.decline : AnnouncementReply.turn;
+  }
+  return switch (answer) {
+    false => AnnouncementReply.decline,
+    true => AnnouncementReply.accept,
+    null => AnnouncementReply.turn,
+  };
+}
+
 /// A spoken yes or no, for confirmations asked out loud.
 bool? spokenYesNo(String text) {
   final t = text.toLowerCase().trim();
   if (RegExp(r"^(yes|yeah|yep|sure|ok(ay)?|go ahead|do it|please do|correct|"
-          r"that'?s right)\b")
+          r"that'?s right)(?:,? please)?[.!]?$")
       .hasMatch(t)) {
     return true;
   }
@@ -45,6 +127,16 @@ bool? spokenYesNo(String text) {
   return null;
 }
 
+/// A recogniser for before the session has chosen one: hears nothing.
+class _Idle implements RecognizerPort {
+  @override
+  bool get isListening => false;
+  @override
+  Future<void> start(void Function(String, bool) onWords) async {}
+  @override
+  Future<void> stop() async {}
+}
+
 /// Runs the conversation: speak, listen, think, speak again - until the
 /// user says goodbye, goes quiet, or taps end.
 class VoiceSessionController extends ChangeNotifier {
@@ -53,15 +145,32 @@ class VoiceSessionController extends ChangeNotifier {
     required this.chat,
     this.voice = const ExaVoice(),
     SpeechOutput? speech,
-  }) : speech = speech ?? SpeechOutput();
+  }) {
+    // Locked or not: the user opted in to the voice servers, and an
+    // announcement over the lock screen is where Exa's voice matters most.
+    this.speech = speech ??
+        SpeechOutput(servers: () async => _ended ? null : _servers);
+  }
 
   final AgentOrchestrator orchestrator;
   final ChatRepository chat;
   final ExaVoice voice;
-  final SpeechOutput speech;
+  late final SpeechOutput speech;
+  VoiceServers? _servers;
+  SpeechProfile _profile = const SpeechProfile();
+  VoiceTurn? _turn;
   final SpeechToText _stt = SpeechToText();
-  late final UtteranceListener _utterances =
-      UtteranceListener(SpeechToTextPort(_stt));
+
+  /// The on-device recogniser on the microphone "Hey Exa" opened, when the
+  /// model is installed; otherwise Android's recogniser through [_stt].
+  NativeListening? _native;
+  UtteranceListener _utterances = UtteranceListener(_Idle());
+  final _schedule = ScheduleSession();
+  ActivityHandle? _activity;
+  Timer? _renewMic;
+  BargeInPlayback? _playback;
+  bool get canCorrect => _schedule.canCorrect;
+  bool get canCutIn => _playback != null;
 
   VoicePhase phase = VoicePhase.starting;
   bool locked = false;
@@ -77,7 +186,7 @@ class VoiceSessionController extends ChangeNotifier {
   static const _maxSilences = 2;
 
   Future<void> start() async {
-    _launches = voice.launches.listen((launch) => _begin(launch));
+    _launches = voice.launches.listen(_onLaunch);
     final launch = await voice.consumeLaunch() ??
         const VoiceLaunch(mode: VoiceLaunch.listen);
     await _begin(launch);
@@ -85,22 +194,83 @@ class VoiceSessionController extends ChangeNotifier {
 
   bool _running = false;
 
+  /// True from the goodbye on: the conversation is closing.
+  bool _closing = false;
+
+  /// A launch ("Hey Exa", the side button) that came in while closing.
+  VoiceLaunch? _relaunch;
+
+  void _onLaunch(VoiceLaunch launch) {
+    if (_closing || _ended) {
+      // "Hey Exa" said over the goodbye reaches this screen, which is about
+      // to close and would take the new conversation with it (seen on the
+      // phone: heard, then nothing). Cut the goodbye short; [end] starts
+      // the new conversation here instead of closing.
+      _relaunch = launch;
+      unawaited(speech.stop());
+      return;
+    }
+    unawaited(_begin(launch));
+  }
+
   Future<void> _begin(VoiceLaunch launch) async {
     // A second launch while talking (another follow-up, the side button
     // again) does not start a second conversation over the first; its
     // notification stays for later.
     if (_running || _ended) return;
     _running = true;
-    locked = await voice.isLocked();
-    _sttReady = _sttReady ||
-        await _stt.initialize(onError: (_) {}, onStatus: (_) {});
-    if (!_sttReady) {
-      problem = 'Exa cannot use the microphone. Allow it in the app '
-          'settings, then try again.';
-      _set(VoicePhase.ended);
+    // A voice session owns the mic even between turns. Renew the wake
+    // service's five-minute fallback and keep idle analysis out of the gaps.
+    final activity = await AgentActivityRepository(orchestrator.registry.database)
+        .begin(ActivitySurface.interactive, detail: 'voice');
+    if (_ended) {
+      await activity.end();
       return;
     }
+    _activity = activity;
+    locked = await voice.isLocked();
+    _servers = await VoicePreferences.read();
+    _profile = await SpeechProfile.read();
+    if (_ended) return;
+    unawaited(_servers?.warmUp());
+    // After "Hey Exa" this joins the transcription already running, which
+    // holds whatever the user said while this screen was starting.
+    final native = await NativeListening.open(voice);
+    if (_ended) {
+      await native?.close();
+      return;
+    }
+    if (native != null) {
+      _native = native;
+      _utterances = UtteranceListener(native);
+      _playback = BargeInPlayback(native, speech);
+      unawaited(native.failed.then((_) => _recognizerFailed()));
+    } else {
+      // Android's recogniser needs the microphone the wake word holds.
+      // Renew the wake service's five-minute fallback while talking.
+      _renewMic = Timer.periodic(const Duration(minutes: 3),
+          (_) => unawaited(voice.pauseWakeWord()));
+      _sttReady = _sttReady ||
+          await _stt.initialize(onError: (_) {}, onStatus: (_) {});
+      if (_ended) return;
+      if (!_sttReady) {
+        _releaseSession();
+        await voice.resumeWakeWord();
+        if (_ended) return;
+        problem = 'Exa cannot use the microphone. Allow it in the app '
+            'settings, then try again.';
+        _set(VoicePhase.ended);
+        return;
+      }
+      _utterances = UtteranceListener(SpeechToTextPort(_stt));
+      if (await voice.hasLocalRecognizer()) {
+        _playback = BargeInPlayback(
+            SpeechToTextPort(_stt, onDevice: true), speech);
+      }
+    }
+    if (_ended) return;
     final opening = launch.speak?.trim() ?? '';
+    Interruption? first;
     if (launch.isFollowUp && opening.isNotEmpty) {
       // In the chat history too, so the next turn - here or later in the
       // app - knows what the user is answering.
@@ -108,17 +278,94 @@ class VoiceSessionController extends ChangeNotifier {
         await chat.append('assistant', opening,
             meta: {'source': 'voice_follow_up'});
       } catch (_) {}
-      await _say(opening);
-    } else if (!launch.isFollowUp) {
+      final (talk, next) = await _announce(opening);
+      if (!talk) {
+        await end();
+        return;
+      }
+      first = next;
+    } else if (!launch.isFollowUp &&
+        !ScheduleSession.enabled &&
+        _native == null) {
+      // With the phone's recogniser the wake tone is the cue: a greeting
+      // would talk over a request already under way.
       await _say(locked ? 'Yes?' : 'Hi, what can I do?');
     }
-    await _conversationLoop();
+    await _conversationLoop(first);
   }
 
-  Future<void> _conversationLoop() async {
+  /// Says an announcement or a question Exa raised on its own, then takes
+  /// the user's answer straight away: talking over it, "no" or "not now"
+  /// to dismiss it, "yes" to start, or simply what they want to say.
+  /// Returns whether to carry on talking, and the user's first turn if
+  /// they already gave it.
+  Future<(bool, Interruption?)> _announce(String opening) async {
+    final asks = opening.trimRight().endsWith('?');
+    var cut = await _speak(opening, announcement: true);
+    if (_ended || cut?.kind == InterruptKind.stop) return (false, null);
+    if (cut != null && cut.kind != InterruptKind.pause) return (true, cut);
+    if (!asks && cut == null) {
+      // A question invites the answer by itself; news needs the offer.
+      cut = await _speak('Want to talk about it?', announcement: true);
+      if (_ended || cut?.kind == InterruptKind.stop) return (false, null);
+      if (cut != null && cut.kind != InterruptKind.pause) return (true, cut);
+    }
+    final heard = await _listen(fastSchedule: true, announcement: true);
+    // Silence after an announcement is an answer too: it stays in the
+    // notification for later.
+    if (_ended || heard == null || heard.trim().isEmpty) return (false, null);
+    final reply = announcementReply(heard, asked: asks);
+    if (reply == AnnouncementReply.turn) {
+      return (true, Interruption(InterruptKind.correction, _profile.interpret(heard)));
+    }
+    lines.add(VoiceLine(true, heard));
+    notifyListeners();
+    if (reply == AnnouncementReply.decline) {
+      await _say('Okay.');
+      return (false, null);
+    }
+    await _say('Go ahead.');
+    return (true, null);
+  }
+
+  Future<void> _recognizerFailed() async {
+    if (_ended) return;
+    problem = 'Speech recognition could not start. Try again, or turn the '
+        'phone off and on if it keeps happening.';
+    await _native?.close();
+    _ended = true;
+    _releaseSession();
+    _utterances.cancel();
+    _playback?.cancel();
+    await speech.stop();
+    _set(VoicePhase.ended);
+  }
+
+  /// The user's next turn: what they said over Exa, or a fresh one.
+  Future<String?> _nextTurn(Interruption? cut) async => switch (cut?.kind) {
+        InterruptKind.stop => 'stop',
+        InterruptKind.correction => cut!.text,
+        InterruptKind.request =>
+          await _listen(fastSchedule: true, initial: cut!.text),
+        _ => await _listen(fastSchedule: true),
+      };
+
+  Future<void> _conversationLoop([Interruption? first]) async {
     var silences = 0;
+    var next = first;
     while (!_ended) {
-      final heard = await _listen();
+      final servers = _servers;
+      // Social replies only - greetings and thanks, no personal data - so
+      // the lock screen does not change who answers them.
+      _turn = servers == null ? null : VoiceTurn((text) async {
+        if (_ended) return null;
+        return servers.reply(text);
+      });
+      // The request's first question goes to the fast model: open that
+      // connection while they are still speaking.
+      unawaited(orchestrator.fastRouter?.warmUp());
+      var heard = await _nextTurn(next);
+      next = null;
       if (_ended) return;
       if (heard == null || heard.trim().isEmpty) {
         silences++;
@@ -128,114 +375,396 @@ class VoiceSessionController extends ChangeNotifier {
         }
         continue;
       }
+      if (NativeListening.isWakeOnly(heard)) {
+        // "Hey Exa" and a pause: they are about to ask. A greeting now
+        // would talk over the request, so keep listening; only a silence
+        // after the call gets a "Yes?".
+        _timing('wake only, still listening');
+        final rest = await _listen(
+            fastSchedule: true, noSpeechFor: const Duration(seconds: 4));
+        if (_ended) return;
+        if (rest == null ||
+            rest.trim().isEmpty ||
+            NativeListening.isWakeOnly(rest)) {
+          next = await _speak('Yes?');
+          continue;
+        }
+        heard = rest;
+      }
       silences = 0;
-      lines.add(VoiceLine(true, heard));
+      // A correction folded into the request shows as what they said.
+      final joined = heard.lastIndexOf(whileWorking);
+      lines.add(VoiceLine(true,
+          joined < 0 ? heard : heard.substring(joined + whileWorking.length)));
       notifyListeners();
       if (voiceSessionEnd.hasMatch(heard.trim())) {
-        await _say('Okay. Talk soon.');
-        await end();
+        await _goodbye('Okay. Talk soon.');
         return;
       }
-      final reply = await _think(heard);
+      locked = await voice.isLocked();
       if (_ended) return;
-      await _say(reply);
+      final thought = await _think(heard);
+      if (_ended) return;
+      if (thought.next != null) {
+        // They spoke while Exa was working: that is the turn now.
+        next = thought.next;
+        continue;
+      }
+      next = await _speak(thought.reply!, allowSchedule: canCorrect);
     }
   }
-
-  /// Silence longer than this while thinking is answered with a word, so a
-  /// slow model does not look like Exa not having heard.
-  static const holdOn = Duration(seconds: 4);
 
   /// A turn that takes longer than this is given up on out loud; its answer
   /// still lands in the chat when the model finishes. On a local server
   /// that is busy with a background digest, a turn can wait minutes.
   static const giveUp = Duration(minutes: 2);
 
-  Future<String> _think(String text) async {
+  /// Runs [text] and, with the phone's recogniser, keeps listening while
+  /// it works. Speech that arrives meanwhile supersedes the request: its
+  /// What a replaced turn had already changed before it was stopped, as a
+  /// note for the turn that replaces it - so a task it created is not
+  /// created twice. Reads are left out. Empty when it changed nothing.
+  Future<String> _alreadyDone(
+      Future<void> done, AgentTurnResult? Function() result) async {
+    try {
+      await done.timeout(const Duration(seconds: 3));
+    } catch (_) {
+      return '';
+    }
+    final changes = [
+      for (final r in result()?.executionRecords ?? const <ToolExecutionRecord>[])
+        if (!r.isControlPlane &&
+            r.status == ToolExecutionStatus.success &&
+            CapabilityGate.capabilityOf(r.toolName) != ToolCapability.read)
+          _describeChange(r),
+    ];
+    return changes.isEmpty
+        ? ''
+        : '\n\n(Already done before that, do not repeat: '
+            '${changes.join('; ')}.)';
+  }
+
+  static String _describeChange(ToolExecutionRecord r) {
+    final data = r.rawResult is Map ? r.rawResult as Map : const {};
+    final name = data['title'] ?? data['name'] ?? r.arguments['title'] ??
+        r.arguments['name'];
+    final what = ToolLabels.describe(r.toolName);
+    return name is String && name.isNotEmpty ? '$what "$name"' : what;
+  }
+
+  /// reply is not spoken, its approvals are refused, and the new words are
+  /// the next turn - folded into the original when they correct it.
+  /// Returns the reply to speak, or the turn that replaced it.
+  Future<({String? reply, Interruption? next})> _think(String text) async {
     _set(VoicePhase.thinking);
-    final run = orchestrator.run(
+    _timing('thinking');
+    var active = true;
+    var confirming = false;
+    // Cancelled when newer words replace this turn: its request stops on
+    // the AI server at once, so the newer turn does not wait behind it.
+    final cancel = AiCancelToken();
+    final run = AiCancelToken.run(cancel, () => orchestrator.run(
       text,
-      onConfirm: _confirmAloud,
+      scheduleSession: _schedule,
+      voiceReply: _turn?.reply,
+      onConfirm: (tool, input) async {
+        if (!active || _ended) return false;
+        // The question needs the microphone the listener below is using.
+        confirming = true;
+        _utterances.cancel();
+        try {
+          return await _confirmAloud(tool, () => active && !_ended);
+        } finally {
+          confirming = false;
+          if (active && !_ended) _set(VoicePhase.thinking);
+        }
+      },
       // On the lock screen anyone could be holding the phone: reads and
       // local changes only, everything else waits for an unlock.
       policy: locked ? CapabilityPolicy.lockScreen : null,
       userMeta: const {'source': 'voice'},
-    );
-    final holdOnTimer = Timer(holdOn, () {
-      if (phase == VoicePhase.thinking && !_ended) {
-        speech.speak('One moment.');
-      }
-    });
+    ));
+    var finished = false;
+    AgentTurnResult? result;
+    Object? failure;
+    final done = run
+        .timeout(giveUp)
+        .then<void>((r) => result = r, onError: (Object e) => failure = e)
+        .whenComplete(() => finished = true);
     try {
-      final result = await run.timeout(giveUp);
-      final reply = result.assistantText.trim();
-      return reply.isEmpty ? 'Done.' : reply;
-    } on TimeoutException {
-      return 'Sorry, that is taking too long - the AI server may be busy '
-          'with something else. I will put the answer in the chat when it '
-          'is ready.';
-    } catch (e) {
-      return 'Sorry, that did not work. $e';
+      if (_native != null) {
+        while (!finished && !_ended) {
+          if (confirming) {
+            await Future.any(
+                [done, Future<void>.delayed(const Duration(milliseconds: 200))]);
+            continue;
+          }
+          final listening = _utterances.listen(
+            needsMoreTime: _profile.needsMoreTime,
+            finalSilence: const Duration(milliseconds: 500),
+            onWords: (words) {
+              partial = words;
+              notifyListeners();
+            },
+          );
+          // Done while they are silent: stop listening and answer. Done
+          // while they are mid-sentence: hear them out first.
+          unawaited(done.then((_) {
+            if (partial.isEmpty) _utterances.cancel();
+          }));
+          final heard = await listening;
+          partial = '';
+          if (_ended) {
+            cancel.cancel();
+            return (reply: null, next: null);
+          }
+          if (heard == null || confirming) continue;
+          final said = _profile.interpret(NativeListening.stripWake(heard));
+          var meant = speechWhileThinking(said);
+          String? fastSaid;
+          if (meant == WhileThinking.amend) {
+            // The word lists only settle the clear cases; the fast model
+            // tells an addition from a new request, a cancel or an aside.
+            fastSaid = await orchestrator.fastRouter
+                ?.speechWhileWorking(request: text, said: said);
+            meant = whileThinkingFrom(fastSaid) ?? meant;
+          }
+          _timing('heard while thinking', '"$said" -> ${meant.name}'
+              '${fastSaid == null ? '' : ' (fast: $fastSaid)'}');
+          switch (meant) {
+            case WhileThinking.ignore:
+              continue;
+            case WhileThinking.cancel:
+              active = false;
+              cancel.cancel();
+              lines.add(VoiceLine(true, said));
+              return (reply: 'Okay.', next: null);
+            case WhileThinking.amend:
+              active = false;
+              cancel.cancel();
+              final doneSoFar = await _alreadyDone(done, () => result);
+              return (
+                reply: null,
+                next: Interruption(InterruptKind.correction,
+                    '$text\n\n$whileWorking$said$doneSoFar'),
+              );
+            case WhileThinking.replace:
+              active = false;
+              cancel.cancel();
+              final doneSoFar = await _alreadyDone(done, () => result);
+              return (
+                reply: null,
+                next: Interruption(InterruptKind.correction, '$said$doneSoFar'),
+              );
+          }
+        }
+      }
+      await done;
+      final d = result?.diagnostics;
+      _timing(
+          'answer ready',
+          failure != null
+              ? 'failed: $failure'
+              : d == null
+                  ? '(no diagnostics: fast path)'
+                  : 'routing ${d.routingDuration.inMilliseconds}ms, '
+                      'tools ${d.toolLoopDuration.inMilliseconds}ms '
+                      '${result!.toolsUsed}, '
+                      'writing ${d.synthesisDuration.inMilliseconds}ms '
+                      '(synthesis ${d.synthesisPerformed}, '
+                      'repair ${d.repairPerformed}, '
+                      'verified ${d.verificationPerformed}), '
+                      '${d.fastHints.isEmpty ? '' : 'fast ${d.fastHints.join('+')}, '}'
+                      '${d.draftKeptOver == null ? '' : 'draft kept over ${d.draftKeptOver}, '}'
+                      // Why the writer ran, when it did: what the router
+                      // asked for, what code wrote, and the draft's fault.
+                      'outputs ${[for (final o in d.requiredOutputs) o.name]}, '
+                      '${d.deterministicRender == null ? '' : 'rendered ${d.deterministicRender}, '}'
+                      '${d.draftRewrittenBecause == null ? '' : 'draft rewritten: ${d.draftRewrittenBecause}, '}'
+                      '${(result!.report?.hasWarnings ?? false) || (result!.report?.hasFailures ?? false) ? 'warnings or failures, ' : ''}'
+                      'reply ${result!.assistantText.length} chars');
+      if (failure is TimeoutException) {
+        active = false;
+        _utterances.cancel();
+        await speech.stop();
+        return (
+          reply: 'Sorry, that is taking too long - the AI server may be busy '
+              'with something else. I will put the answer in the chat when it '
+              'is ready.',
+          next: null,
+        );
+      }
+      if (failure != null || result == null) {
+        return (reply: 'Sorry, that did not work. Please try again.', next: null);
+      }
+      final reply = result!.assistantText.trim();
+      return (reply: reply.isEmpty ? 'Done.' : reply, next: null);
     } finally {
-      holdOnTimer.cancel();
+      active = false;
     }
   }
 
   /// Asks for approval out loud, and takes a spoken yes or no.
-  Future<bool> _confirmAloud(String tool, Map<String, Object?> input) async {
+  Future<bool> _confirmAloud(String tool, bool Function() active) async {
+    if (!active()) return false;
     final action = ToolLabels.describe(tool);
     for (var attempt = 0; attempt < 2; attempt++) {
-      await _say(attempt == 0
+      final played = await _say(attempt == 0
           ? 'Should I $action? Say yes or no.'
           : 'Sorry, yes or no?');
+      if (!played || !active()) return false;
       final heard = await _listen();
+      if (!active()) return false;
       final answer = heard == null ? null : spokenYesNo(heard);
       if (heard != null && heard.isNotEmpty) {
         lines.add(VoiceLine(true, heard));
       }
       if (answer != null) {
         _set(VoicePhase.thinking);
-        return answer;
+        return answer && !await voice.isLocked() && active();
       }
     }
     _set(VoicePhase.thinking);
     return false;
   }
 
-  Future<void> _say(String text) async {
-    if (_ended || text.trim().isEmpty) return;
+  /// Speaks without taking interruptions, for prompts such as approvals:
+  /// whatever was said over it is dropped, so it cannot answer early.
+  /// Says [text] and ends the session - with the microphone handed back
+  /// to "Hey Exa" first, so the wake word is heard again while the goodbye
+  /// is still playing rather than seconds after it.
+  Future<void> _goodbye(String text) async {
+    _closing = true;
+    final native = _native;
+    _native = null;
+    _utterances.cancel();
+    await native?.close();
+    await _say(text);
+    await end();
+  }
+
+  Future<bool> _say(String text) async {
+    if (_ended || text.trim().isEmpty) return false;
     lines.add(VoiceLine(false, text));
     _set(VoicePhase.speaking);
-    await speech.speak(text);
+    final played = await speech.speak(text);
+    _native?.discard();
+    return played;
+  }
+
+  /// Speaks with the microphone open and returns what the user said over
+  /// it, if anything.
+  Future<Interruption?> _speak(String text,
+      {bool allowSchedule = false, bool announcement = false}) async {
+    final playback = _playback;
+    if (playback == null) {
+      await _say(text);
+      return null;
+    }
+    if (_ended || text.trim().isEmpty) return null;
+    lines.add(VoiceLine(false, text));
+    _set(VoicePhase.speaking);
+    _timing('speaking', '${text.length} chars');
+    final cut = await playback.play(text,
+        allowSchedule: allowSchedule, announcement: announcement);
+    // Played out: the last words still in the recogniser are Exa's own.
+    if (cut == null) _native?.discard();
+    return cut;
   }
 
   /// One utterance, or null when nothing was said. The turn ends after a
   /// real silence, not at the recogniser's first pause - see
   /// [UtteranceListener].
-  Future<String?> _listen() async {
-    if (_ended) return null;
-    partial = '';
-    _set(VoicePhase.listening);
-    final heard = await _utterances.listen(onWords: (text) {
-      partial = text;
-      notifyListeners();
-    });
-    partial = '';
-    return heard;
+  /// `--dart-define=EXA_VOICE_DEBUG=true` logs when each step of a turn
+  /// happened, counted from the last change in what was heard - roughly
+  /// when the user stopped talking. Phonon's first audio is logged by the
+  /// player (ExaPcmPlayer) on the same clock.
+  static const _debug = bool.fromEnvironment('EXA_VOICE_DEBUG');
+  DateTime? _lastWords;
+
+  void _timing(String step, [String detail = '']) {
+    if (!_debug) return;
+    final since = _lastWords == null
+        ? '?'
+        : '${DateTime.now().difference(_lastWords!).inMilliseconds}';
+    debugPrint('exa-timing +${since}ms $step $detail');
   }
 
-  /// Tap on the orb: interrupt Exa, or stop waiting and listen now.
+  Future<String?> _listen({
+    bool fastSchedule = false,
+    bool announcement = false,
+    String? initial,
+    Duration? noSpeechFor,
+  }) async {
+    if (_ended) return null;
+    partial = initial ?? '';
+    _set(VoicePhase.listening);
+    final heard = await _utterances.listen(
+      needsMoreTime: fastSchedule ? _profile.needsMoreTime : null,
+      initial: initial,
+      noSpeechFor: noSpeechFor,
+      onStablePartial: fastSchedule ? _turn?.prepare : null,
+      // The phone's recogniser has already waited out 0.8 s of silence
+      // before it finalises, so finish almost at once: anything said after
+      // that is still heard while Exa works on the request. Android's
+      // recogniser finalises at any breath.
+      finalSilence: _native != null
+          ? const Duration(milliseconds: 150)
+          : fastSchedule && _servers != null
+              ? const Duration(milliseconds: 750)
+              : null,
+      fastFinal: fastSchedule
+          ? (text) => _schedule.preview(text) != null ||
+              (_turn?.prepare(text) ?? false)
+          : null,
+      onWords: (text) {
+        partial = text;
+        _lastWords = DateTime.now();
+        notifyListeners();
+      },
+    );
+    partial = '';
+    _timing('heard', heard ?? '(nothing)');
+    if (heard == null) return null;
+    final said = NativeListening.stripWake(heard);
+    // Spoken approvals and announcement replies must be classified verbatim.
+    return fastSchedule && !announcement ? _profile.interpret(said) : said;
+  }
+
+  /// Tap on the orb to stop playback and return to listening.
   Future<void> interrupt() async {
-    if (phase == VoicePhase.speaking) await speech.stop();
+    if (phase == VoicePhase.speaking) {
+      _playback?.cancel();
+      await speech.stop();
+    }
+  }
+
+  void _releaseSession() {
+    _renewMic?.cancel();
+    unawaited(_activity?.end());
+    _activity = null;
   }
 
   Future<void> end() async {
     if (_ended) return;
     _ended = true;
+    _closing = true;
+    _releaseSession();
+    _playback?.cancel();
     await speech.stop();
     _utterances.cancel();
+    await _native?.close();
     if (_stt.isListening) await _stt.cancel();
     _set(VoicePhase.ended);
+    final again = _relaunch;
+    if (again != null) {
+      _relaunch = null;
+      _ended = false;
+      _closing = false;
+      _running = false;
+      await _begin(again);
+      return;
+    }
     await _launches?.cancel();
     await voice.finishSession();
   }
@@ -248,7 +777,11 @@ class VoiceSessionController extends ChangeNotifier {
   @override
   void dispose() {
     _ended = true;
+    _releaseSession();
+    _playback?.cancel();
+    _utterances.cancel();
     speech.stop();
+    unawaited(_native?.close());
     _stt.cancel();
     _launches?.cancel();
     super.dispose();
@@ -288,7 +821,9 @@ class _VoiceSessionScreenState extends State<VoiceSessionScreen> {
 
   String get _status => switch (c.phase) {
         VoicePhase.starting => 'Starting...',
-        VoicePhase.speaking => 'Exa is speaking - tap to interrupt',
+        VoicePhase.speaking => !c.canCutIn
+            ? 'Exa is speaking - tap to interrupt'
+            : 'Talk any time to interrupt',
         VoicePhase.listening =>
           c.partial.isEmpty ? 'Listening...' : c.partial,
         VoicePhase.thinking => 'Thinking...',

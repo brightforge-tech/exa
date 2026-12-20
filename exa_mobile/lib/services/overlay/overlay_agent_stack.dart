@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../agent/orchestrator/agent_intelligence.dart';
 import '../../agent/orchestrator/agent_orchestrator.dart';
+import '../../agent/orchestrator/fast_router.dart';
 import '../../agent/tools/tool_registry.dart';
 import '../../data/database/app_database.dart';
 import '../../data/repositories/attachment_repository.dart';
@@ -135,6 +136,9 @@ AgentOrchestrator buildOverlayOrchestrator({
     audioTranscriber: OpenAiAudioTranscriber(settings: settings),
     intelligence:
         AgentIntelligence.standard(database: database, registry: registry),
+    // The same fast decisions as the main app: "Hey Exa" sessions and the
+    // overlay are where speed matters most (does nothing until set up).
+    fastRouter: FastRouter(settings: settings, database: database),
   );
   runner.orchestratorFactory = () => orchestrator;
   return orchestrator;

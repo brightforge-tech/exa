@@ -23,11 +23,25 @@ class ResponseVoice {
     'actions_completed',
   ];
 
+  /// Exa is an assistant people talk to: any reply may be read aloud as
+  /// well as shown, so every reply is written to be heard. Shared by the
+  /// main prompt and the reply writers so they cannot drift apart.
+  static const spoken = '''
+- Write every reply so it sounds natural read aloud - it may be spoken as
+  well as shown. Lead with the answer, then the details, in plain sentences.
+  No bullet points, numbered lists, headings, bold, tables, links or emoji:
+  when several things matter, say them in a sentence ("You've got three
+  things today: the dentist at ten, Caleb at two and the supplier review at
+  four."). Keep every fact the request needs - names, times, places,
+  amounts - and drop only filler. A long answer is fine when the request
+  needs it; split it into short paragraphs.''';
+
   static const rules = '''
 How to write the message:
 - You are writing to the person who uses this app, on their phone. Write the
-  way a capable human assistant would text them: plain everyday words, short
-  sentences, lead with the outcome.
+  way a capable human assistant would talk to them: plain everyday words,
+  short sentences, lead with the outcome.
+$spoken
 - Never mention tool names, function names or internal machinery: no
   "sync_messages", "execution report", "action phase", "contract", "outputs",
   "claims", "batch", "operations", "recorded", ids or JSON field names. Say

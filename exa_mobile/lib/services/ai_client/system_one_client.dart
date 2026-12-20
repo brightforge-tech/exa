@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 
 import '../../data/repositories/settings_repository.dart';
 
@@ -160,7 +162,7 @@ class SystemOneClient {
     this.model = defaultModel,
     http.Client? httpClient,
     this.timeout = defaultTimeout,
-  }) : _http = httpClient ?? http.Client();
+  }) : _http = httpClient ?? _shared;
 
   final String baseUrl;
   final String? apiKey;
@@ -169,6 +171,13 @@ class SystemOneClient {
   final http.Client _http;
 
   static const defaultModel = 'kev-latest';
+
+  /// One connection for every request, kept open between turns. From the
+  /// phone the model is reached through a Funnel, where opening a
+  /// connection (TCP and TLS) costs 0.5-0.7 s and a request on an open one
+  /// about 0.24 s - more than the model's own answer.
+  static final http.Client _shared =
+      IOClient(HttpClient()..idleTimeout = const Duration(minutes: 5));
 
   /// A decision is supposed to take well under a second (Kev-0.8B on a
   /// desktop CPU: about 0.6 s). Past a few seconds it is not a fast path any
@@ -187,6 +196,17 @@ class SystemOneClient {
       model: await settings.getSystemOneModel(),
       httpClient: httpClient,
     );
+  }
+
+  /// Opens the connection ahead of the first question, so that question
+  /// does not pay for it. Any answer will do, even a 404: no model work.
+  /// Never throws.
+  Future<void> warmUp() async {
+    try {
+      await _http.get(_uri('/health'), headers: _headers).timeout(timeout);
+    } catch (_) {
+      // Only an optimisation: the first question opens it instead.
+    }
   }
 
   Uri _uri(String path) {

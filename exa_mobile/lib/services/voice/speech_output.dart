@@ -3,20 +3,25 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 
-/// Exa's voice: reads replies aloud through the phone's own text-to-speech
-/// engine.
-///
-/// The platform engine rather than a cloud voice on purpose. It works
-/// offline, costs nothing, and sends the reply nowhere - the same promise
-/// the rest of the app makes about where text goes. A user who wants a
-/// different voice installs or picks one in Android's text-to-speech
-/// settings, and Exa uses it.
+import 'phonon_playback.dart';
+import 'voice_preferences.dart';
+import 'voice_servers.dart';
+
+/// Use Android speech by default and when an opted-in server is unreachable.
 class SpeechOutput {
-  SpeechOutput({FlutterTts? tts}) : _tts = tts ?? FlutterTts();
+  SpeechOutput({FlutterTts? tts, Future<VoiceServers?> Function()? servers,
+      PhononPlayback Function()? playback})
+      : _tts = tts ?? FlutterTts(),
+        _servers = servers ?? VoicePreferences.read,
+        _playback = playback ?? PhononPlayback.new;
 
   final FlutterTts _tts;
+  final Future<VoiceServers?> Function() _servers;
+  final PhononPlayback Function() _playback;
+  PhononPlayback? _current;
   bool _ready = false;
   bool _speaking = false;
+  int _generation = 0;
 
   /// The most characters read aloud from one reply. A long reply (a digest,
   /// a list of twenty tasks) is a screen's worth of text, and listening to
@@ -27,9 +32,7 @@ class SpeechOutput {
 
   Future<void> _ensureReady() async {
     if (_ready) return;
-    // speak() completes when the utterance has finished, so a conversation
-    // can start listening again only once Exa has stopped talking - never
-    // while the microphone would hear Exa's own voice.
+    // The session needs a reliable playback boundary for mic handover.
     await _tts.awaitSpeakCompletion(true);
     await _tts.setSpeechRate(0.5);
     await _tts.setPitch(1.0);
@@ -41,21 +44,44 @@ class SpeechOutput {
   Future<bool> speak(String text) async {
     final spoken = forSpeech(text);
     if (spoken.isEmpty) return false;
+    final generation = ++_generation;
     try {
-      await _ensureReady();
-      await _tts.stop();
+      await _halt();
+      if (generation != _generation) return false;
       _speaking = true;
+      final servers = await _servers();
+      if (generation != _generation) return false;
+      if (servers != null) {
+        final playback = _current = _playback();
+        final result = await playback.play(servers, spoken);
+        if (generation != _generation) return false;
+        _current = null;
+        if (result != PlaybackResult.unavailable) {
+          return result == PlaybackResult.complete;
+        }
+      }
+      await _ensureReady();
+      if (generation != _generation) return false;
       final result = await _tts.speak(spoken);
-      return result == 1;
+      return generation == _generation && result == 1;
     } catch (_) {
       return false;
     } finally {
-      _speaking = false;
+      if (generation == _generation) _speaking = false;
     }
   }
 
-  Future<void> stop() async {
+  Future<void> stop() {
+    _generation++;
     _speaking = false;
+    return _halt();
+  }
+
+  Future<void> _halt() async {
+    final playback = _current;
+    _current = null;
+    await playback?.stop();
+    if (!_ready) return;
     try {
       await _tts.stop();
     } catch (_) {
@@ -86,9 +112,10 @@ class SpeechOutput {
     if (out.length <= maxSpokenChars) return out;
     final cut = out.substring(0, maxSpokenChars);
     final lastStop = cut.lastIndexOf(RegExp(r'[.!?]\s'));
+    final space = cut.lastIndexOf(' ');
     final head = lastStop > maxSpokenChars ~/ 2
         ? cut.substring(0, lastStop + 1)
-        : '${cut.substring(0, cut.lastIndexOf(' '))}...';
+        : '${space > 0 ? cut.substring(0, space) : cut}...';
     return '$head The rest is on your screen.';
   }
 

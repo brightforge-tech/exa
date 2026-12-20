@@ -96,6 +96,7 @@ class Reminder {
         'remind_at': remindAt.toIso8601String(),
         // Quote this, don't re-derive the weekday - see [agentDateTimeLabel].
         'remind_at_label': agentDateTimeLabel(remindAt),
+        'remind_at_relative': agentRelativeLabel(remindAt),
         if (recurrenceRule != null) 'recurrence_rule': recurrenceRule,
         'status': status,
       };

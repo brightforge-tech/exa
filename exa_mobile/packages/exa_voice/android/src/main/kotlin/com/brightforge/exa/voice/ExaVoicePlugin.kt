@@ -7,9 +7,11 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.speech.SpeechRecognizer
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.PluginRegistry
@@ -30,9 +32,13 @@ class ExaVoicePlugin :
 
     companion object {
         const val CHANNEL = "com.brightforge.exa/voice"
+        const val ASR_CHANNEL = "com.brightforge.exa/asr"
     }
 
     private var channel: MethodChannel? = null
+    private var transcripts: EventChannel? = null
+    private var transcriptSink: ((Map<String, Any>) -> Unit)? = null
+    private var pcm: ExaPcmPlayer? = null
     private lateinit var context: Context
     private var activity: Activity? = null
     private var activityBinding: ActivityPluginBinding? = null
@@ -42,12 +48,34 @@ class ExaVoicePlugin :
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
+        pcm = ExaPcmPlayer(binding.binaryMessenger, context)
         channel = MethodChannel(binding.binaryMessenger, CHANNEL).also {
             it.setMethodCallHandler(this)
+        }
+        // What the on-device recogniser hears, for the engine that listens.
+        transcripts = EventChannel(binding.binaryMessenger, ASR_CHANNEL).also {
+            it.setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+                    val sink: (Map<String, Any>) -> Unit = { events.success(it) }
+                    transcriptSink = sink
+                    VoiceAudio.attach(sink)
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    transcriptSink?.let { VoiceAudio.detach(it) }
+                    transcriptSink = null
+                }
+            })
         }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        pcm?.close()
+        pcm = null
+        transcriptSink?.let { VoiceAudio.detach(it) }
+        transcriptSink = null
+        transcripts?.setStreamHandler(null)
+        transcripts = null
         channel?.setMethodCallHandler(null)
         channel = null
     }
@@ -107,6 +135,30 @@ class ExaVoicePlugin :
                     pendingLaunch = null
                 }
                 "isLocked" -> result.success(VoiceLauncher.isLocked(context))
+                "hasLocalRecognizer" -> result.success(
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+                )
+                "hasNativeAsr" -> result.success(VoiceAudio.hasModel(context))
+                "localPlaceNames" -> {
+                    val prefs = WakeWordService.prefs(context)
+                    call.argument<Boolean>("enabled")?.let {
+                        prefs.edit().putBoolean(VoiceAudio.LOCAL_PLACES, it).apply()
+                    }
+                    result.success(prefs.getBoolean(VoiceAudio.LOCAL_PLACES, false))
+                }
+                "beginListening" -> result.success(VoiceAudio.begin(context))
+                "beginPractice" -> result.success(
+                    if (VoiceAudio.activeSession == 0) VoiceAudio.begin(context) else 0
+                )
+                "renewListening" -> {
+                    VoiceAudio.renew(call.argument<Int>("session") ?: 0)
+                    result.success(null)
+                }
+                "endListening" -> {
+                    VoiceAudio.end(call.argument<Int>("session") ?: 0)
+                    result.success(null)
+                }
                 "finishSession" -> {
                     activity?.finishAndRemoveTask()
                     result.success(null)
@@ -176,6 +228,20 @@ class ExaVoicePlugin :
                         WakeWordService.send(context, WakeWordService.ACTION_START)
                     }
                     result.success(null)
+                }
+                "learnWakeWord" -> {
+                    val prefs = WakeWordService.prefs(context)
+                    WakeEnrollment.listen(
+                        context,
+                        call.argument<String>("keywords")
+                            ?: prefs.getString(WakeWordService.KEY_KEYWORDS, null)
+                                ?.takeIf { it.isNotBlank() }
+                            ?: WakeWordService.DEFAULT_KEYWORDS,
+                        prefs.getFloat(
+                            WakeWordService.KEY_THRESHOLD,
+                            WakeWordService.DEFAULT_THRESHOLD,
+                        ),
+                    ) { result.success(it) }
                 }
                 "pauseWakeWord" -> {
                     WakeWordService.send(context, WakeWordService.ACTION_PAUSE)

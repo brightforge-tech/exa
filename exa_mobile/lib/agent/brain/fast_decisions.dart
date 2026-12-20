@@ -83,6 +83,21 @@ class FastDecisions {
   /// Which tool group a chat request needs; see `FastRouter`.
   static const purposeRoute = 'route';
 
+  /// Speed decisions on a chat turn; see `FastRouter` and `ModelCalls`.
+  /// Whether a message needs tools at all (small talk is answered without
+  /// deliberation).
+  static const purposeSmallTalk = 'small_talk';
+
+  /// Whether a request needs careful reasoning (raises the thinking level).
+  static const purposeCareful = 'careful';
+
+  /// Whether the tool loop's own draft already answers the request (skips
+  /// the rewrite).
+  static const purposeDraftComplete = 'draft_complete';
+
+  /// What the user meant by speaking while Exa was working.
+  static const purposeSpeechWhileThinking = 'speech_while_thinking';
+
   static const kindDuplicate = 'task_duplicate';
   static const sourceSystemOne = 'system_one';
 

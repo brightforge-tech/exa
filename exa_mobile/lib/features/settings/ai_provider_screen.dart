@@ -12,6 +12,7 @@ import '../../services/ai_client/deepseek_client.dart';
 import '../../services/ai_client/on_device_catalog.dart';
 import '../../shared/providers.dart';
 import 'on_device_models_controller.dart';
+import '../../services/ai_client/model_calls.dart';
 
 final aiProviderProvider = FutureProvider.autoDispose<String>(
     (ref) => ref.watch(settingsRepositoryProvider).getAiProvider());
@@ -21,6 +22,8 @@ final localModelProvider = FutureProvider.autoDispose<String>(
     (ref) => ref.watch(settingsRepositoryProvider).getLocalModel());
 final localVisionProvider = FutureProvider.autoDispose<bool>(
     (ref) => ref.watch(settingsRepositoryProvider).getLocalVision());
+final adaptiveThinkingProvider = FutureProvider.autoDispose<bool>(
+    (ref) => ref.watch(settingsRepositoryProvider).isAdaptiveThinkingEnabled());
 final localContextProvider = FutureProvider.autoDispose<int>(
     (ref) => ref.watch(settingsRepositoryProvider).getLocalContextTokens());
 final hasLocalKeyProvider = FutureProvider.autoDispose<bool>(
@@ -466,6 +469,25 @@ class _LocalSection extends ConsumerWidget {
           onChanged: (value) async {
             await ref.read(settingsRepositoryProvider).setLocalVision(value);
             ref.invalidate(localVisionProvider);
+          },
+        ),
+        SwitchListTile(
+          secondary: const Icon(Icons.speed),
+          value: ref.watch(adaptiveThinkingProvider).value ?? true,
+          title: const Text('Think only as much as each step needs'),
+          subtitle: const Text(
+              'Everyday requests (tasks, reminders, your schedule, messages, '
+              'email) think briefly, and replies are written quickly from '
+              'what was found. Building apps, APIs, workflows and anything '
+              'complex still think fully. Off: every step thinks at the '
+              "server's default, which is slower."),
+          isThreeLine: true,
+          onChanged: (value) async {
+            await ref
+                .read(settingsRepositoryProvider)
+                .setAdaptiveThinking(value);
+            ModelCalls.adaptive = value;
+            ref.invalidate(adaptiveThinkingProvider);
           },
         ),
         ListTile(

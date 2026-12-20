@@ -11,6 +11,37 @@ void main() {
   final thursday = DateTime(2026, 7, 30, 9);
 
   group('agentDateTimeLabel', () {
+    // Reported: a phone-calendar event at 9:00 was read out as 13:00. Synced
+    // events are stored in UTC; the label is what the model quotes.
+    test('a time stored in UTC is labelled in local time', () {
+      final stored = DateTime.utc(2026, 12, 19, 13);
+      final local = stored.toLocal();
+      final hh = local.hour.toString().padLeft(2, '0');
+      final mm = local.minute.toString().padLeft(2, '0');
+      expect(agentDateTimeLabel(stored), endsWith('at $hh:$mm'));
+      expect(agentDateTimeLabel(stored), agentDateTimeLabel(local));
+    });
+
+    test('an event synced as UTC gets local labels in its tool output', () {
+      final item = ScheduleItem.fromRow({
+        'id': 'e1',
+        'title': 'Dawson - Team B Cleaning',
+        'start_at': '2026-12-19T13:00:00.000Z',
+        'end_at': '2026-12-19T16:00:00.000Z',
+        'created_at': '2026-12-01T00:00:00.000Z',
+        'updated_at': '2026-12-01T00:00:00.000Z',
+      });
+      final json = item.toAgentJson();
+      final start = DateTime.utc(2026, 12, 19, 13).toLocal();
+      final end = DateTime.utc(2026, 12, 19, 16).toLocal();
+      expect(json['start_at_label'], agentDateTimeLabel(start));
+      expect(json['end_at_label'], agentDateTimeLabel(end));
+      expect(
+          agentRelativeLabel(DateTime.utc(2026, 12, 19, 13),
+              now: DateTime.utc(2026, 12, 19, 13).toLocal()),
+          'today');
+    });
+
     test('names the weekday that the date actually falls on', () {
       expect(agentDateTimeLabel(thursday), 'Thursday, July 30, 2026 at 09:00');
       expect(agentDateTimeLabel(thursday), isNot(contains('Tuesday')));

@@ -9,6 +9,9 @@ several things are built the way they are. The "why" sections are the ones
 worth reading before changing anything — most of them exist because the
 obvious design failed in a specific way.
 
+For the proposed voice and conversation revamp, see
+[Always-on Exa](ALWAYS_ON_EXA.md).
+
 **Scale:** ~282 Dart files in `lib/`, 91 test files, ~1,330 tests. SQLite
 schema v29. 59 agent tools across 11 domains. 4 workflow skills. 4 AI providers.
 
