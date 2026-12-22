@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../services/messaging/messaging_bridge.dart';
+import '../../services/phone/phone_bridge.dart';
 import '../../shared/providers.dart';
 
 /// Everything about chat capture in one place, in the order the user has to
@@ -17,7 +18,11 @@ class _CaptureState {
     required this.pending,
     required this.dropped,
     this.probe = const [],
+    this.voiceNotes = false,
   });
+
+  /// Whether Exa may read WhatsApp's voice-note folder.
+  final bool voiceNotes;
 
   final bool hasAccess;
   final bool connected;
@@ -44,6 +49,7 @@ final _captureStateProvider =
     pending: await bridge.spoolPendingCount(),
     dropped: await bridge.droppedCount(),
     probe: await bridge.mediaProbeReport(),
+    voiceNotes: await ref.watch(phoneBridgeProvider).hasVoiceNoteFolder(),
   );
 });
 
@@ -88,6 +94,8 @@ class ChatAppsScreen extends ConsumerWidget {
                     'Telegram and Google Messages.'),
               ),
             for (final app in state.apps) _AppToggle(app: app),
+            if (state.apps.any((a) => a.packageName == 'com.whatsapp'))
+              _VoiceNotesTile(state: state),
             const Divider(height: 1),
             _ImportTile(),
             _InboxTile(state: state),
@@ -207,6 +215,46 @@ class _AppToggle extends ConsumerWidget {
         }
         await bridge.setAllowedPackages(current.toList());
         ref.invalidate(_captureStateProvider);
+      },
+    );
+  }
+}
+
+/// WhatsApp voice notes: their notification holds no audio, so Exa reads the
+/// file from WhatsApp's folder, which the user picks once.
+class _VoiceNotesTile extends ConsumerWidget {
+  const _VoiceNotesTile({required this.state});
+
+  final _CaptureState state;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return SwitchListTile(
+      secondary: const Icon(Icons.mic_none),
+      title: const Text('Read WhatsApp voice notes'),
+      subtitle: Text(state.voiceNotes
+          ? 'New voice notes are turned into text on this phone.'
+          : 'Android will show the voice-note folder. Tap "Use this folder", '
+              'then "Allow". Exa sees no other folder.'),
+      value: state.voiceNotes,
+      onChanged: (value) async {
+        final messenger = ScaffoldMessenger.of(context);
+        String? problem;
+        if (value) {
+          problem = switch (
+              await ref.read(messagingBridgeProvider).pickVoiceNoteFolder()) {
+            'wrong_folder' => 'That was a different folder. Choose the one '
+                'called "WhatsApp Voice Notes".',
+            null => 'This phone could not open its folder picker.',
+            _ => null,
+          };
+        } else {
+          await ref.read(phoneBridgeProvider).releaseVoiceNoteFolder();
+        }
+        ref.invalidate(_captureStateProvider);
+        if (problem != null) {
+          messenger.showSnackBar(SnackBar(content: Text(problem)));
+        }
       },
     );
   }
@@ -412,10 +460,12 @@ class _LimitsCard extends StatelessWidget {
             'device - it is never uploaded to the internet. Images are '
             'only ever shown to an AI provider that can see them; when '
             'yours cannot, Exa says so instead of guessing at the picture. '
-            'A voice note is transcribed into text by the local AI server '
-            'you set in Settings > AI provider, and its audio goes only '
-            'to that server and nowhere else; a voice note with no '
-            'transcript yet shows only its size and format. Documents '
+            'A voice note is turned into text on this phone. Only if that '
+            'fails is its audio sent, and only to the local AI server you '
+            'set in Settings > AI provider. A voice note with no transcript '
+            'yet shows only its size and format. WhatsApp keeps voice notes out '
+            'of its notifications, so they need the folder switch above. '
+            'Documents '
             'still appear only as a placeholder. An app that puts no '
             'media into its notification gives Exa nothing to save - the '
             'matrix above shows what each app actually hands over.',

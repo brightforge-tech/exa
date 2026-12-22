@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.speech.SpeechRecognizer
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -140,12 +142,32 @@ class ExaVoicePlugin :
                         SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
                 )
                 "hasNativeAsr" -> result.success(VoiceAudio.hasModel(context))
+                "hasParakeet" -> result.success(RecordingTranscriber.hasModel(context))
+                "transcribeRecording" -> {
+                    val path = call.argument<String>("path")
+                    if (path.isNullOrBlank()) {
+                        result.error("voice_error", "Missing audio path", null)
+                    } else {
+                        val main = Handler(Looper.getMainLooper())
+                        RecordingTranscriber.transcribe(context, path) { outcome ->
+                            main.post { result.success(outcome) }
+                        }
+                    }
+                }
                 "localPlaceNames" -> {
                     val prefs = WakeWordService.prefs(context)
                     call.argument<Boolean>("enabled")?.let {
                         prefs.edit().putBoolean(VoiceAudio.LOCAL_PLACES, it).apply()
                     }
                     result.success(prefs.getBoolean(VoiceAudio.LOCAL_PLACES, false))
+                }
+                "beginSpeakerAudio" -> {
+                    SpeakerAudio.acquireSpeechRoute(context)
+                    result.success(true)
+                }
+                "endSpeakerAudio" -> {
+                    SpeakerAudio.releaseSpeechRoute()
+                    result.success(null)
                 }
                 "beginListening" -> result.success(VoiceAudio.begin(context))
                 "beginPractice" -> result.success(
@@ -208,23 +230,52 @@ class ExaVoicePlugin :
                 }
                 "setWakeWordEnabled" -> {
                     val enabled = call.argument<Boolean>("enabled") ?: false
-                    WakeWordService.prefs(context).edit()
+                    val p = WakeWordService.prefs(context)
+                    p.edit()
                         .putBoolean(WakeWordService.KEY_ENABLED, enabled)
                         .apply()
+                    val recording = p.getBoolean(WakeWordService.KEY_RECORD_ENABLED, false)
+                    val desired = enabled || recording
                     WakeWordService.send(
                         context,
-                        if (enabled) WakeWordService.ACTION_START else WakeWordService.ACTION_STOP,
+                        when {
+                            desired && WakeWordService.isRunning -> WakeWordService.ACTION_RELOAD
+                            desired -> WakeWordService.ACTION_START
+                            else -> WakeWordService.ACTION_STOP
+                        },
                     )
                     result.success(status())
                 }
+                "setRecordingEnabled" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    val p = WakeWordService.prefs(context)
+                    // commit, not apply: the service reads these the moment
+                    // the start/reload below reaches it.
+                    p.edit()
+                        .putBoolean(WakeWordService.KEY_RECORD_ENABLED, enabled)
+                        .putBoolean(WakeWordService.KEY_RECORD_SET, true)
+                        .commit()
+                    val wake = p.getBoolean(WakeWordService.KEY_ENABLED, false)
+                    val desired = wake || enabled
+                    WakeWordService.send(
+                        context,
+                        when {
+                            desired && WakeWordService.isRunning -> WakeWordService.ACTION_RELOAD
+                            desired -> WakeWordService.ACTION_START
+                            else -> WakeWordService.ACTION_STOP
+                        },
+                    )
+                    result.success(status())
+                }
+                "recordingSpoolPath" -> result.success(RecordingSpool.path(context))
                 "ensureWakeWord" -> {
                     // Called when the app comes to the front: the one moment
                     // Android lets a microphone service start, so a listener
                     // lost to a reboot comes back here.
-                    if (WakeWordService.prefs(context)
-                            .getBoolean(WakeWordService.KEY_ENABLED, false) &&
-                        !WakeWordService.isRunning
-                    ) {
+                    val p = WakeWordService.prefs(context)
+                    val wake = p.getBoolean(WakeWordService.KEY_ENABLED, false)
+                    val record = p.getBoolean(WakeWordService.KEY_RECORD_ENABLED, false)
+                    if ((wake || record) && !WakeWordService.isRunning) {
                         WakeWordService.send(context, WakeWordService.ACTION_START)
                     }
                     result.success(null)
@@ -296,6 +347,15 @@ class ExaVoicePlugin :
                 WakeWordService.KEY_THRESHOLD,
                 WakeWordService.DEFAULT_THRESHOLD,
             ).toDouble(),
+            "recording_enabled" to prefs.getBoolean(
+                WakeWordService.KEY_RECORD_ENABLED,
+                false,
+            ),
+            "recording_active" to VoiceAudio.isRecordingActive,
+            "recording_set" to prefs.getBoolean(
+                WakeWordService.KEY_RECORD_SET,
+                false,
+            ),
             "can_full_screen" to VoiceLauncher.canUseFullScreen(context),
             "can_open_from_background" to VoiceLauncher.canStartFromBackground(context),
             "locked" to VoiceLauncher.isLocked(context),

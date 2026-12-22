@@ -195,6 +195,11 @@ class MessagingBridge {
 
   Future<void> rebindListener() => _call<void>('rebindListener');
 
+  /// Opens Android's folder picker on WhatsApp's voice notes. `granted`,
+  /// `wrong_folder` or `cancelled`; null when the phone has no picker.
+  Future<String?> pickVoiceNoteFolder() =>
+      _call<String>('pickVoiceNoteFolder');
+
   Future<bool> isCaptureEnabled() async =>
       await _call<bool>('isCaptureEnabled') ?? false;
 

@@ -4,7 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
-import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -12,17 +11,12 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.NoiseSuppressor
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.k2fsa.sherpa.onnx.EndpointConfig
 import com.k2fsa.sherpa.onnx.EndpointRule
 import com.k2fsa.sherpa.onnx.FeatureConfig
-import com.k2fsa.sherpa.onnx.OfflineModelConfig
-import com.k2fsa.sherpa.onnx.OfflineRecognizer
-import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
-import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
@@ -43,28 +37,26 @@ import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
  * and, while the recogniser loads, a queue capped at [MAX_QUEUED]. Both are
  * dropped when the session ends.
  *
- * While Exa speaks in a session the phone switches to call-style audio
- * ([enterCallAudio]): the microphone reopens as VOICE_COMMUNICATION and the
- * phone enters communication mode, the only setup in which its echo
- * canceller is given what the speaker plays. In voice-recognition mode the
- * canceller attaches but has no reference, and the recogniser heard Exa's
- * replies word for word. The switch happens when Exa first speaks, never
- * at the wake word, so the reopen cannot cut a request short; the session
- * stays in call audio until it ends.
+ * Every capture path uses the speakerphone communication route
+ * ([SpeakerAudio]): VOICE_COMMUNICATION with the loudspeaker selected, so the
+ * platform audio policy can choose the phone's far-field/back microphone
+ * instead of the close-talk mic. While Exa speaks in a session the phone
+ * also enters call-style communication mode ([enterCallAudio]), the setup in
+ * which its echo canceller is given what the speaker plays. The mode switch
+ * happens when Exa first speaks, never at the wake word, so the reopen cannot
+ * cut a request short; the session stays in call audio until it ends. An
+ * actual phone or app call keeps control of the route while it is active.
  *
  * A session is a lease: [begin] takes it, [renew] extends it, and it lapses
  * after [LEASE_MS] without a renewal, so a session that crashed cannot keep
  * the microphone.
  *
- * Two passes: the streaming recogniser gives the live words and decides
- * where a sentence ends; that sentence's audio is then transcribed again by
- * the larger offline model in [FINAL_DIR] (Parakeet), on its own thread,
- * and that text is the sentence's final. Live words of the next sentence
- * wait until it is posted, so the app sees segments in order. Without the
- * final model (not loaded yet, failed, or a sentence over [FINAL_MAX]) the
- * streaming text is the final, as before. The final model is loaded when a
- * session starts and let go [FINAL_IDLE_MS] after it ends: ~1 GB of memory
- * the standby spotter has no use for.
+ * One model does all the transcribing: a streaming recogniser (Nemotron) gives
+ * the live words, decides where a sentence ends, and its text at that point is
+ * the sentence's final. Saved recordings ([RecordingTranscriber]) share the
+ * same instance. It is loaded when a session or a recording job starts and let
+ * go [IDLE_RELEASE_MS] after the last one ends: ~0.8 GB of memory the standby
+ * spotter has no use for.
  */
 object VoiceAudio {
     private const val TAG = "ExaAudio"
@@ -81,13 +73,14 @@ object VoiceAudio {
     private const val MAX_QUEUED = SAMPLE_RATE * 30
     private const val MAX_EVENTS = 200
     const val LEASE_MS = 60_000L
-    private const val IDLE_RELEASE_MS = 5 * 60_000L
+    private const val IDLE_RELEASE_MS = 60_000L
     private const val ASR_DIR = "asr"
-    private const val FINAL_DIR = "asr-final"
-    /** Longer sentences keep the streaming text: the final pass would take
-     *  too long, and the audio is not worth holding. */
-    private const val FINAL_MAX = SAMPLE_RATE * 30
-    private const val FINAL_IDLE_MS = 60_000L
+    /**
+     * Quiet after speech that ends a sentence. The model answers in 560 ms
+     * steps, so at 0.8 s a pause inside a sentence could end it while the next
+     * word was already being heard, and that word was lost ("late, please").
+     */
+    private const val SENTENCE_PAUSE = 1.2f
     const val LOCAL_PLACES = "asr_trinidad_tobago_places"
     private const val PLACE_WORDS = "trinidad-tobago.txt"
 
@@ -105,6 +98,8 @@ object VoiceAudio {
     @Volatile private var capturing = false
     @Volatile private var standby: Standby? = null
     private var onWake: ((Int) -> Unit)? = null
+    /** Opt-in conversation/call recorder, fed the same blocks as [standby]. */
+    @Volatile private var recorder: ConversationRecorder? = null
 
     // ------------------------------------------------------------ session
     @Volatile private var session = 0
@@ -118,20 +113,8 @@ object VoiceAudio {
     @Volatile private var loading = false
     private val releaseIdle = Runnable { releaseRecognizer() }
 
-    // ---------------------------------------------------------- final pass
-    /** Guards [finalModel] while it decodes, loads or is released. */
-    private val finalLock = Any()
-    @Volatile private var finalModel: OfflineRecognizer? = null
-    @Volatile private var finalLoading = false
-    private var finalPresent: Boolean? = null
-    private val finalWorker = java.util.concurrent.Executors.newSingleThreadExecutor {
-        Thread(it, "exa-asr-final")
-    }
-    /** Sentences handed to the final pass and not yet posted (asrLock). */
-    private var finalsPending = 0
-    /** The newest live words held back meanwhile: session, segment, text (asrLock). */
-    private var heldPartial: Triple<Int, Int, String>? = null
-    private val releaseFinalIdle = Runnable { releaseFinal() }
+    /** True while a saved recording is using the shared recogniser. */
+    @Volatile private var recordingJob = false
 
     // ------------------------------------------------------------- events
     private var sink: ((Map<String, Any>) -> Unit)? = null
@@ -145,12 +128,17 @@ object VoiceAudio {
     val activeSession: Int get() = session
     /** The microphone is open (standby or a session). */
     val isCapturing: Boolean get() = capturing
+    /** A conversation/call recorder is configured and the capture loop is live. */
+    val isRecordingActive: Boolean get() = capturing && session == 0 && recorder != null
+
+    /** A conversation or call is being written to a file right now. */
+    val isRecordingSegment: Boolean get() = recorder?.isRecordingSegment == true
 
     private var modelPresent: Boolean? = null
 
     fun hasModel(context: Context): Boolean = modelPresent ?: try {
         Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizer")
-        context.assets.list(ASR_DIR)?.contains("encoder.onnx") == true
+        context.assets.list(ASR_DIR)?.contains("encoder.int8.onnx") == true
     } catch (e: Throwable) {
         false
     }.also { modelPresent = it }
@@ -159,12 +147,44 @@ object VoiceAudio {
      * Sets or clears the wake word detector. Clearing it while no session
      * holds the microphone stops recording, so another recogniser can use it.
      */
+    @Synchronized
     fun setStandby(context: Context, detector: Standby?, wake: ((Int) -> Unit)?): Boolean {
         app = context.applicationContext
         detector?.reset()
         standby = detector
         onWake = wake
-        return if (detector != null) ensureCapture() else true.also { stopIfIdle() }
+        return if (detector != null || recorder != null) {
+            ensureCapture()
+        } else {
+            true.also { stopIfIdle() }
+        }
+    }
+
+    /**
+     * Enables or disables opt-in conversation/call recording on the shared
+     * capture loop. Enabling keeps [ConversationRecorder] configured even if
+     * the microphone cannot open yet (permission missing); disabling finalizes
+     * any active segment and stops capture when no wake detector remains.
+     */
+    @Synchronized
+    fun setRecording(context: Context, enabled: Boolean): Boolean {
+        app = context.applicationContext
+        if (enabled) {
+            if (recorder == null) {
+                recorder = try {
+                    ConversationRecorder(app)
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Could not load the speech detector", e)
+                    return false
+                }
+            }
+            return ensureCapture()
+        }
+        val old = recorder
+        recorder = null
+        old?.finishAll()
+        stopIfIdle()
+        return true
     }
 
     /**
@@ -202,8 +222,6 @@ object VoiceAudio {
         queued.clear()
         main.removeCallbacks(releaseIdle)
         main.postDelayed(releaseIdle, IDLE_RELEASE_MS)
-        main.removeCallbacks(releaseFinalIdle)
-        main.postDelayed(releaseFinalIdle, FINAL_IDLE_MS)
         stopIfIdle()
     }
 
@@ -229,10 +247,8 @@ object VoiceAudio {
         preRollPending = preRoll
         session = id
         main.removeCallbacks(releaseIdle)
-        main.removeCallbacks(releaseFinalIdle)
         renew(id)
         loadRecognizer()
-        loadFinal()
         return id
     }
 
@@ -262,6 +278,9 @@ object VoiceAudio {
         if (session == 0 || callAudio) return
         val audio = context.getSystemService(AudioManager::class.java) ?: return
         try {
+            // Mark it as Exa's own call audio before changing mode so the
+            // capture loop does not mistake it for an incoming phone call.
+            SpeakerAudio.setOwnCall(context, true)
             audio.mode = AudioManager.MODE_IN_COMMUNICATION
             // Android refuses the switch without a word (only a system log)
             // when MODIFY_AUDIO_SETTINGS is missing.
@@ -270,30 +289,12 @@ object VoiceAudio {
             } else {
                 Log.i(TAG, "Call audio on")
             }
-            route(audio)
+            SpeakerAudio.refresh(context)
             callAudio = true
         } catch (e: Exception) {
             Log.w(TAG, "Could not switch to call audio", e)
             runCatching { audio.mode = AudioManager.MODE_NORMAL }
-        }
-    }
-
-    /** Communication mode plays to the earpiece by default: use a headset if
-     *  one is connected, otherwise the loudspeaker. */
-    private fun route(audio: AudioManager) {
-        if (Build.VERSION.SDK_INT >= 31) {
-            val devices = audio.availableCommunicationDevices
-            val device = listOf(
-                AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                AudioDeviceInfo.TYPE_USB_HEADSET,
-                AudioDeviceInfo.TYPE_BLE_HEADSET,
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
-            ).firstNotNullOfOrNull { type -> devices.firstOrNull { it.type == type } }
-            if (device != null) audio.setCommunicationDevice(device)
-        } else {
-            @Suppress("DEPRECATION")
-            audio.isSpeakerphoneOn = !(audio.isWiredHeadsetOn || audio.isBluetoothScoOn)
+            SpeakerAudio.setOwnCall(context, false)
         }
     }
 
@@ -303,22 +304,20 @@ object VoiceAudio {
         callAudio = false
         val audio = if (::app.isInitialized) app.getSystemService(AudioManager::class.java) else null
         try {
-            if (Build.VERSION.SDK_INT >= 31) {
-                audio?.clearCommunicationDevice()
-            } else {
-                @Suppress("DEPRECATION")
-                audio?.isSpeakerphoneOn = false
-            }
             audio?.mode = AudioManager.MODE_NORMAL
         } catch (e: Exception) {
             Log.w(TAG, "Could not leave call audio", e)
+        }
+        if (::app.isInitialized) {
+            SpeakerAudio.setOwnCall(app, false)
+            SpeakerAudio.refresh(app)
         }
     }
 
     // ------------------------------------------------------------ capture
 
     private fun stopIfIdle() {
-        if (session == 0 && standby == null) capturing = false
+        if (session == 0 && standby == null && recorder == null) capturing = false
     }
 
     @SuppressLint("MissingPermission")
@@ -330,18 +329,25 @@ object VoiceAudio {
             return false
         }
         worker?.join(1500)
+        SpeakerAudio.startCapture(app)
         val source = wantedSource()
-        val record = openRecord(source) ?: return false
+        val record = openRecord(source)
+        if (record == null) {
+            SpeakerAudio.stopCapture()
+            return false
+        }
         capturing = true
         worker = Thread({ loop(record, source) }, "exa-audio").apply { start() }
         return true
     }
 
     private fun wantedSource(): Int =
-        if (session != 0 && callAudio) {
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION
-        } else {
+        // A real phone/app call owns its route; keep the old recognition
+        // source there. Every Exa-owned capture uses the speakerphone route.
+        if (SpeakerAudio.isExternalCallActive(app)) {
             MediaRecorder.AudioSource.VOICE_RECOGNITION
+        } else {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
         }
 
     @SuppressLint("MissingPermission")
@@ -382,9 +388,10 @@ object VoiceAudio {
         var streamSession = 0
         var segment = 0
         var lastText = ""
-        // The audio of the sentence being heard, for the final pass.
-        val heard = ArrayList<FloatArray>()
-        var heardSamples = 0
+        var callWakeMuted = false
+        // Recogniser time and audio of the sentence so far, for the log.
+        var workNanos = 0L
+        var workSamples = 0
         val effects = mutableListOf<AudioEffect>()
         var effectsOn = false
 
@@ -431,29 +438,8 @@ object VoiceAudio {
             pending.clear()
             pendingSamples = 0
             lastText = ""
-            heard.clear()
-            heardSamples = 0
-        }
-
-        /** Keeps [block] for the final pass, up to [FINAL_MAX]. */
-        fun hear(block: FloatArray) {
-            heardSamples += block.size
-            if (heardSamples <= FINAL_MAX) heard += block else heard.clear()
-        }
-
-        /** The sentence's audio, or null when it ran past [FINAL_MAX]. */
-        fun takeHeard(): FloatArray? {
-            val out = if (heardSamples in 1..FINAL_MAX) {
-                FloatArray(heardSamples).also { all ->
-                    var at = 0
-                    for (b in heard) { b.copyInto(all, at); at += b.size }
-                }
-            } else {
-                null
-            }
-            heard.clear()
-            heardSamples = 0
-            return out
+            workNanos = 0
+            workSamples = 0
         }
 
         /** Feeds one block to the recogniser of session [id]. */
@@ -470,33 +456,34 @@ object VoiceAudio {
                     stream = it
                     streamSession = id
                 }
+                workSamples += pendingSamples + samples.size
                 while (pending.isNotEmpty()) {
-                    val block = pending.removeFirst()
-                    s.acceptWaveform(block, SAMPLE_RATE)
-                    hear(block)
+                    s.acceptWaveform(pending.removeFirst(), SAMPLE_RATE)
                 }
                 pendingSamples = 0
                 s.acceptWaveform(samples, SAMPLE_RATE)
-                hear(samples)
+                val started = System.nanoTime()
                 while (asr.isReady(s)) asr.decode(s)
+                workNanos += System.nanoTime() - started
                 val text = asr.getResult(s).text.trim()
                 if (asr.isEndpoint(s)) {
-                    val audio = takeHeard()
                     if (text.isNotEmpty()) {
-                        finish(id, segment, text, audio)
+                        emit(id, segment, text, true)
                         segment++
+                        // Timing only: never the words.
+                        Log.i(
+                            TAG,
+                            "Sentence took ${workNanos / 1_000_000} ms " +
+                                "for ${workSamples * 1000L / SAMPLE_RATE} ms of audio",
+                        )
                     }
+                    workNanos = 0
+                    workSamples = 0
                     asr.reset(s)
                     lastText = ""
                 } else if (text != lastText) {
                     lastText = text
-                    if (text.isNotEmpty()) {
-                        if (finalsPending > 0) {
-                            heldPartial = Triple(id, segment, text)
-                        } else {
-                            emit(id, segment, text, false)
-                        }
-                    }
+                    if (text.isNotEmpty()) emit(id, segment, text, false)
                 }
             }
         }
@@ -514,12 +501,13 @@ object VoiceAudio {
             if (next.audioSource == wanted) source = wanted
             record = next
             record.startRecording()
-            Log.i(TAG, "Microphone source ${if (source == MediaRecorder.AudioSource.VOICE_COMMUNICATION) "call" else "recognition"}")
+            Log.i(TAG, "Microphone source ${if (source == MediaRecorder.AudioSource.VOICE_COMMUNICATION) "speakerphone" else "recognition"}")
         }
 
         try {
             record.startRecording()
             while (capturing) {
+                SpeakerAudio.refresh(app)
                 val wanted = wantedSource()
                 if (wanted != source) {
                     switchSource(wanted)
@@ -530,6 +518,9 @@ object VoiceAudio {
                 val samples = FloatArray(n) { buffer[it] / 32768f }
                 val id = session
                 if (id != 0) {
+                    // Exa's own session owns the mic: finalize any conversation
+                    // or call segment first so Exa is never recorded back.
+                    recorder?.suspend()
                     if (streamSession != id && (stream != null || pending.isNotEmpty())) {
                         closeStream()
                     }
@@ -545,33 +536,57 @@ object VoiceAudio {
                         closeStream()
                         setEffects(false)
                         standby?.reset()
-                    }
-                    val detector = standby
-                    if (detector == null) {
-                        capturing = false
-                    } else if (!detector.accept(samples)) {
-                        // Not heard: keep listening.
-                    } else if (!hasModel(app)) {
-                        // Heard, but no recogniser of our own: Android's
-                        // takes the microphone, so let go of it (session 0).
-                        capturing = false
-                        val wake = onWake
-                        main.post { wake?.invoke(0) }
-                    } else {
-                        // Heard: the session starts here, from the ring, before
-                        // this block joins it, so nothing after "Exa" is lost.
-                        val woke = startSession(preRoll = false)
-                        streamSession = woke
-                        setEffects(true)
-                        val head = ringTail()
-                        val joined = FloatArray(head.size + n)
-                        head.copyInto(joined)
-                        samples.copyInto(joined, head.size)
-                        recognize(woke, joined)
-                        val wake = onWake
-                        main.post { wake?.invoke(woke) }
+                        // Never hand Exa's own session tail to the conversation
+                        // recorder as pre-roll.
                         ringFilled = 0
-                        continue
+                        ringEnd = 0
+                        recorder?.resumeAfterSession()
+                    }
+                    val rec = recorder
+                    val detector = standby
+                    if (detector == null && rec == null) {
+                        capturing = false
+                    } else {
+                        val inCall = rec?.isInCall() == true
+                        var woke = false
+                        if (detector != null) {
+                            if (inCall) {
+                                // Don't wake Exa from a call's audio; keep the
+                                // spotter clean until the call ends.
+                                if (!callWakeMuted) {
+                                    detector.reset()
+                                    callWakeMuted = true
+                                }
+                            } else {
+                                callWakeMuted = false
+                                woke = detector.accept(samples)
+                            }
+                        }
+                        if (woke) {
+                            // Wake phrase takes the mic into an Exa session:
+                            // close the conversation first.
+                            rec?.suspend()
+                            if (!hasModel(app)) {
+                                capturing = false
+                                val wake = onWake
+                                main.post { wake?.invoke(0) }
+                            } else {
+                                val wokeId = startSession(preRoll = false)
+                                streamSession = wokeId
+                                setEffects(true)
+                                val head = ringTail()
+                                val joined = FloatArray(head.size + n)
+                                head.copyInto(joined)
+                                samples.copyInto(joined, head.size)
+                                recognize(wokeId, joined)
+                                val wake = onWake
+                                main.post { wake?.invoke(wokeId) }
+                                ringFilled = 0
+                                continue
+                            }
+                        } else {
+                            rec?.accept(samples) { ringTail() }
+                        }
                     }
                 }
                 for (v in samples) {
@@ -584,22 +599,28 @@ object VoiceAudio {
             Log.w(TAG, "Capture stopped", e)
         } finally {
             capturing = false
+            recorder?.suspend()
             runCatching { record.stop() }
             record.release()
             setEffects(false)
             synchronized(asrLock) { closeStream() }
             leaveCallAudio()
+            SpeakerAudio.stopCapture()
         }
     }
 
     // --------------------------------------------------------- recogniser
 
+    @Synchronized
     private fun loadRecognizer() {
         // The wake service starts recognition before Flutter can join.
         // Keep just this public vocabulary switch in the service prefs.
         val places = WakeWordService.prefs(app).getBoolean(LOCAL_PLACES, false)
         val hotwords = if (places) PLACE_WORDS else ""
         if (loading || recognizer?.config?.hotwordsFile == hotwords) return
+        // A recording is being transcribed with the loaded one: the setting
+        // waits for the next session.
+        if (recordingJob && recognizer != null) return
         // Settings changed since the last session. Rebuild only between
         // sessions, before accepting audio for the next stream.
         val previous = synchronized(asrLock) {
@@ -607,18 +628,19 @@ object VoiceAudio {
         }
         loading = true
         Thread({
+            val started = System.nanoTime()
             try {
                 previous?.release()
                 val config = OnlineRecognizerConfig(
                     featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
                     modelConfig = OnlineModelConfig(
                         transducer = OnlineTransducerModelConfig(
-                            encoder = "$ASR_DIR/encoder.onnx",
-                            decoder = "$ASR_DIR/decoder.onnx",
-                            joiner = "$ASR_DIR/joiner.onnx",
+                            encoder = "$ASR_DIR/encoder.int8.onnx",
+                            decoder = "$ASR_DIR/decoder.int8.onnx",
+                            joiner = "$ASR_DIR/joiner.int8.onnx",
                         ),
                         tokens = "$ASR_DIR/tokens.txt",
-                        modelType = "zipformer2",
+                        // Two threads: four were slower on the S25.
                         numThreads = 2,
                     ),
                     // A segment ends after a short pause; whether the turn has
@@ -626,7 +648,7 @@ object VoiceAudio {
                     // segments across longer pauses.
                     endpointConfig = EndpointConfig(
                         rule1 = EndpointRule(false, 2.4f, 0.0f),
-                        rule2 = EndpointRule(true, 0.8f, 0.0f),
+                        rule2 = EndpointRule(true, SENTENCE_PAUSE, 0.0f),
                         rule3 = EndpointRule(false, 0.0f, 20.0f),
                     ),
                     enableEndpoint = true,
@@ -636,6 +658,7 @@ object VoiceAudio {
                 )
                 val loaded = OnlineRecognizer(app.assets, config)
                 synchronized(asrLock) { recognizer = loaded }
+                Log.i(TAG, "Recogniser loaded in ${(System.nanoTime() - started) / 1_000_000} ms")
             } catch (e: Throwable) {
                 Log.w(TAG, "Could not load the recogniser", e)
                 // The app falls back to Android's recogniser for the session.
@@ -648,117 +671,80 @@ object VoiceAudio {
     }
 
     private fun releaseRecognizer() {
-        if (session != 0) return
         synchronized(asrLock) {
+            if (session != 0 || recordingJob) return
             recognizer?.release()
             recognizer = null
         }
     }
 
-    // ---------------------------------------------------------- final pass
-
-    private fun hasFinal(): Boolean = finalPresent ?: try {
-        app.assets.list(FINAL_DIR)?.contains("encoder.int8.onnx") == true
-    } catch (e: Throwable) {
-        false
-    }.also { finalPresent = it }
+    // --------------------------------------------------- saved recordings
 
     /**
-     * Posts the final text of sentence [segment]: [rough] (the streaming
-     * recogniser's) at once when there is no final model, otherwise after
-     * the final pass over [audio]. Called with asrLock held, from the
-     * capture thread.
+     * Loads the shared recogniser for a saved-recording transcription job and
+     * keeps it alive until [endRecordingTranscription], so a recording never
+     * loads a second copy. Blocks; call from a worker thread.
      */
-    private fun finish(id: Int, segment: Int, rough: String, audio: FloatArray?) {
-        // Live words held back belonged to this sentence; its final replaces them.
-        heldPartial = null
-        if (audio == null || (finalModel == null && finalsPending == 0)) {
-            emit(id, segment, rough, true)
-            return
-        }
-        finalsPending++
-        finalWorker.execute {
-            val text = refine(audio) ?: rough
-            synchronized(asrLock) {
-                emit(id, segment, text, true)
-                finalsPending--
-                if (finalsPending == 0) {
-                    heldPartial?.let { (s, seg, words) -> emit(s, seg, words, false) }
-                    heldPartial = null
-                }
+    fun beginRecordingTranscription(context: Context): Boolean {
+        app = context.applicationContext
+        if (!hasModel(app)) return false
+        // Set under the decoding lock so an idle release already running
+        // cannot drop the model after we mark the job active.
+        synchronized(asrLock) { recordingJob = true }
+        main.removeCallbacks(releaseIdle)
+        loadRecognizer()
+        while (loading) {
+            try {
+                Thread.sleep(20)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
             }
+        }
+        val ok = recognizer != null
+        if (!ok) recordingJob = false
+        return ok
+    }
+
+    /** Lets the recogniser be released again [IDLE_RELEASE_MS] after the job. */
+    fun endRecordingTranscription() {
+        recordingJob = false
+        if (session == 0) {
+            main.removeCallbacks(releaseIdle)
+            main.postDelayed(releaseIdle, IDLE_RELEASE_MS)
         }
     }
 
-    /** The final model's text for [audio], or null to keep the streaming text. */
-    private fun refine(audio: FloatArray): String? = synchronized(finalLock) {
-        val model = finalModel ?: return null
+    /**
+     * Transcribes one chunk of a saved recording on its own stream. The lock
+     * is taken one step at a time, so a conversation that starts meanwhile
+     * keeps its live words. Callers catch failures so a model error becomes a
+     * failed transcription instead of silently reporting silence.
+     */
+    internal fun transcribeChunk(audio: FloatArray): String? {
+        val asr = recognizer ?: throw IllegalStateException("The speech model is not loaded")
         val started = System.nanoTime()
+        val stream = synchronized(asrLock) { asr.createStream() }
         try {
-            val stream = model.createStream()
-            try {
-                stream.acceptWaveform(audio, SAMPLE_RATE)
-                model.decode(stream)
-                model.getResult(stream).text.trim().ifEmpty { null }
-            } finally {
-                stream.release()
+            stream.acceptWaveform(audio, SAMPLE_RATE)
+            // The model works in fixed steps: silence pushes the last words out.
+            stream.acceptWaveform(FloatArray(SAMPLE_RATE), SAMPLE_RATE)
+            stream.inputFinished()
+            while (synchronized(asrLock) {
+                    asr.isReady(stream).also { if (it) asr.decode(stream) }
+                }
+            ) {
+                // The lock is not fair: let the conversation have it.
+                if (session != 0) Thread.sleep(20)
             }
-        } catch (e: Throwable) {
-            Log.w(TAG, "Final pass failed", e)
-            null
+            return synchronized(asrLock) { asr.getResult(stream).text }.trim().ifEmpty { null }
         } finally {
-            // Timing only: never the words.
+            stream.release()
             Log.i(
                 TAG,
-                "Final pass ${(System.nanoTime() - started) / 1_000_000} ms " +
+                "Recording pass ${(System.nanoTime() - started) / 1_000_000} ms " +
                     "for ${audio.size * 1000L / SAMPLE_RATE} ms of audio",
             )
         }
-    }
-
-    private fun loadFinal() {
-        if (finalModel != null || finalLoading || !hasFinal()) return
-        finalLoading = true
-        Thread({
-            val started = System.nanoTime()
-            try {
-                val config = OfflineRecognizerConfig(
-                    featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
-                    modelConfig = OfflineModelConfig(
-                        transducer = OfflineTransducerModelConfig(
-                            encoder = "$FINAL_DIR/encoder.int8.onnx",
-                            decoder = "$FINAL_DIR/decoder.int8.onnx",
-                            joiner = "$FINAL_DIR/joiner.int8.onnx",
-                        ),
-                        tokens = "$FINAL_DIR/tokens.txt",
-                        modelType = "nemo_transducer",
-                        numThreads = 4,
-                    ),
-                    decodingMethod = "greedy_search",
-                )
-                val loaded = OfflineRecognizer(app.assets, config)
-                synchronized(finalLock) { finalModel = loaded }
-                Log.i(TAG, "Final model loaded in ${(System.nanoTime() - started) / 1_000_000} ms")
-                // The session may have ended while it loaded.
-                if (session == 0) {
-                    main.removeCallbacks(releaseFinalIdle)
-                    main.postDelayed(releaseFinalIdle, FINAL_IDLE_MS)
-                }
-            } catch (e: Throwable) {
-                // Streaming text stays the final for this session.
-                Log.w(TAG, "Could not load the final model", e)
-            } finally {
-                finalLoading = false
-            }
-        }, "exa-asr-final-load").start()
-    }
-
-    private fun releaseFinal() {
-        if (session != 0) return
-        synchronized(finalLock) {
-            finalModel?.release()
-            finalModel = null
-        }
-        Log.i(TAG, "Final model released")
     }
 }

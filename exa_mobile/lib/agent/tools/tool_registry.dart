@@ -1527,6 +1527,14 @@ class ToolRegistry {
       },
       execute: (input) async {
         final result = await messageIngest.syncAllDetailed();
+        try {
+          // So a voice note that just came in already reads as its words.
+          await messageIngest.transcribePending(
+            timeBudget: const Duration(seconds: 20),
+          );
+        } catch (_) {
+          // It still reads as a voice note, and a later pass tries again.
+        }
         return ToolResult.ok({
           'result': result.summary,
           'new_messages': result.added,
@@ -3575,6 +3583,15 @@ class ToolRegistry {
                 'the run when nothing is. Leave out for a job that has '
                 'anything else to do.',
           },
+          'report': {
+            'type': 'string',
+            'enum': [ScheduledJob.reportAlways, ScheduledJob.reportWhenFound],
+            'description':
+                'For agent_task and workflow jobs: always = the user hears '
+                'the result of every run; when_found = only when it found '
+                'something. Set it ONLY when the user said which they want; '
+                'otherwise leave it out and the app works it out.',
+          },
           'description': {'type': 'string'},
         },
         'required': ['name', 'job_type'],
@@ -3621,6 +3638,14 @@ class ToolRegistry {
         if (jobType == 'agent_task' &&
             ScheduledJob.runConditions.contains(onlyIf)) {
           scheduleRule['only_if'] = onlyIf;
+        }
+        final report = input['report'];
+        if ((jobType == 'agent_task' || jobType == 'workflow') &&
+            (report == ScheduledJob.reportAlways ||
+                report == ScheduledJob.reportWhenFound)) {
+          scheduleRule.addAll(
+            ScheduledJob.reportRule(report as String, byUser: true),
+          );
         }
         // agent_task runs its instructions verbatim, so an empty one
         // would schedule a job that can only ever fail.

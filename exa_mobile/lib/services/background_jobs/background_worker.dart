@@ -4,6 +4,7 @@ import '../../agent/behaviors/notification_policy.dart';
 import '../../agent/brain/brain_pass.dart';
 import '../../agent/orchestrator/agent_intelligence.dart';
 import '../../agent/orchestrator/agent_orchestrator.dart';
+import '../../agent/orchestrator/fast_router.dart';
 import '../../agent/tools/tool_registry.dart';
 import '../../data/database/app_database.dart';
 import '../../data/repositories/behavior_repository.dart';
@@ -80,6 +81,9 @@ AgentOrchestrator buildJobOrchestrator({
         schedule: schedule, tasks: TaskRepository(database)),
     pendingCalendar: PendingCalendarRepository(database),
     idempotency: IdempotencyRepository(database),
+    // The runner's own, which can turn voice notes into text.
+    chatMessages: runner.chatMessages,
+    messageIngest: runner.messageIngest,
   );
   return AgentOrchestrator(
     client: ClaudeClient(),
@@ -96,6 +100,9 @@ AgentOrchestrator buildJobOrchestrator({
     audioTranscriber: OpenAiAudioTranscriber(settings: settings),
     intelligence:
         AgentIntelligence.standard(database: database, registry: registry),
+    // Only for when a task's result is told: a job turn is never routed by
+    // it.
+    fastRouter: FastRouter(settings: settings, database: database),
   );
 }
 
@@ -166,6 +173,13 @@ Future<void> runBackgroundPass({
     if (executed == 0 && !again) break;
     if ((await JobRepository(database).listDue()).isEmpty) break;
   }
+
+  // After the jobs, which have times to keep, and after any chat sync among
+  // them, which brings in the voice notes.
+  await runner.processRecordings(
+    budget: budget - DateTime.now().difference(startedAt) -
+        JobRunner.minRunSlice,
+  );
 
   // Exa's own thinking, with whatever time the user's jobs left. The pass
   // checks for itself that nothing else needs the model - no job running or

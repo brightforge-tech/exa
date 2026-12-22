@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
+import com.brightforge.exa.phone.VoiceNoteFolder
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -28,7 +29,10 @@ class MessagingChannel(private val activity: Activity) {
 
     companion object {
         const val CHANNEL = "com.brightforge.exa/messaging"
+        private const val FOLDER_REQUEST = 7401
     }
+
+    private var pendingFolder: MethodChannel.Result? = null
 
     /** Set from the launch intent; cleared once Dart has taken it. */
     private var pendingShared: Map<String, Any?>? = null
@@ -52,6 +56,19 @@ class MessagingChannel(private val activity: Activity) {
                 "rebindListener" -> {
                     NotificationAccess.rebind(activity)
                     result.success(null)
+                }
+
+                "pickVoiceNoteFolder" -> {
+                    pendingFolder?.success("cancelled")
+                    pendingFolder = result
+                    try {
+                        activity.startActivityForResult(
+                            VoiceNoteFolder.pickerIntent(), FOLDER_REQUEST,
+                        )
+                    } catch (e: android.content.ActivityNotFoundException) {
+                        pendingFolder = null
+                        result.success(null)
+                    }
                 }
 
                 "isListenerConnected" ->
@@ -156,6 +173,20 @@ class MessagingChannel(private val activity: Activity) {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    /** Called from the activity; true when the result was for the picker. */
+    fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (requestCode != FOLDER_REQUEST) return false
+        val tree = data?.data
+        val outcome = if (resultCode != Activity.RESULT_OK || tree == null) {
+            "cancelled"
+        } else {
+            VoiceNoteFolder.accept(activity, tree)
+        }
+        pendingFolder?.success(outcome)
+        pendingFolder = null
+        return true
     }
 
     /** Called from the activity's intent hooks. */

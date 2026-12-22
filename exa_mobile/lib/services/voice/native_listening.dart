@@ -19,6 +19,7 @@ class NativeListening implements RecognizerPort {
     Future<void> Function(int session)? renew,
     Future<void> Function(int session)? release,
     Duration renewEvery = const Duration(seconds: 20),
+    this.removeWake = true,
   }) : _onClose = release {
     _sub = events.listen(_on);
     _renewal = Timer.periodic(renewEvery, (_) => renew?.call(session));
@@ -26,8 +27,10 @@ class NativeListening implements RecognizerPort {
 
   /// `--dart-define=EXA_NATIVE_ASR=false` hands the microphone back to
   /// Android's recogniser after the wake word, as before.
-  static const enabled =
-      bool.fromEnvironment('EXA_NATIVE_ASR', defaultValue: true);
+  static const enabled = bool.fromEnvironment(
+    'EXA_NATIVE_ASR',
+    defaultValue: true,
+  );
 
   /// Takes the microphone, or joins the session "Hey Exa" already started.
   /// Null when the model or the microphone is unavailable.
@@ -45,14 +48,23 @@ class NativeListening implements RecognizerPort {
     return _open(voice);
   }
 
-  static Future<NativeListening?> practice(ExaVoice voice) async {
+  static Future<NativeListening?> practice(
+    ExaVoice voice, {
+    bool removeWake = true,
+  }) async {
     // Never attach an event sink over another conversation. The native
     // service queues events for this new session until we subscribe.
     final id = await voice.beginPractice();
-    return id <= 0 ? null : _open(voice, practiceId: id);
+    return id <= 0
+        ? null
+        : _open(voice, practiceId: id, removeWake: removeWake);
   }
 
-  static Future<NativeListening?> _open(ExaVoice voice, {int? practiceId}) async {
+  static Future<NativeListening?> _open(
+    ExaVoice voice, {
+    int? practiceId,
+    bool removeWake = true,
+  }) async {
     // Listen before asking, so nothing sent in between is dropped: the
     // controller holds events until the session subscribes.
     final events = StreamController<AsrEvent>();
@@ -70,10 +82,15 @@ class NativeListening implements RecognizerPort {
         await sub.cancel();
         await voice.endListening(session);
       },
+      removeWake: removeWake,
     );
   }
 
   final int session;
+
+  /// Whether a leading "Hey Exa" is treated as a wake phrase and removed.
+  /// Dictation disables this so the spoken words are kept literally.
+  final bool removeWake;
   final Future<void> Function(int session)? _onClose;
   late final StreamSubscription<AsrEvent> _sub;
   late final Timer _renewal;
@@ -101,7 +118,7 @@ class NativeListening implements RecognizerPort {
     }
     if (event.segment == _dropped) return;
     _segment = event.segment;
-    final text = stripWake(event.text);
+    final text = removeWake ? stripWake(event.text) : event.text.trim();
     _segmentOpen = !event.isFinal && text.isNotEmpty;
     if (text.isEmpty) return;
     final handler = _handler;
@@ -147,7 +164,7 @@ class NativeListening implements RecognizerPort {
 
   static final _wakePrefix = RegExp(
     r"^\s*(?:(?:hey|hi|hay|ok(?:ay)?)[\s,]+(?:exa|exo|exe|eksa|ekza|exah|"
-    r"axa|extra|ecsa)|exa)\b[\s,.!?]*",
+    r"axa|extra|ecsa)|exa|axa)\b[\s,.!?]*",
     caseSensitive: false,
   );
 

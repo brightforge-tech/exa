@@ -36,11 +36,26 @@ import '../features/settings/reliability_screen.dart';
 import '../features/settings/settings_screen.dart';
 import '../features/settings/tool_activity_screen.dart';
 import '../features/transcribe/transcribe_editor_screen.dart';
-import '../features/transcribe/transcripts_list_screen.dart';
+import '../features/recordings/recording_detail_screen.dart';
+import '../features/recordings/recordings_list_screen.dart';
 import '../data/models/dynamic_screen.dart';
 import '../features/tasks/tasks_screen.dart';
 import '../shared/providers.dart';
 import '../shared/theme/exa_theme.dart';
+
+/// Opens [route] from outside the app: a notification, the widget, an intent.
+///
+/// Screens that live outside the tab shell are pushed on top of it, so Back
+/// returns to Exa instead of closing it and the chat stays loaded.
+void openRoute(GoRouter router, String route) {
+  const outsideShell = ['/recordings', '/transcribe', '/files', '/screen'];
+  final path = Uri.parse(route).path;
+  final onTop = outsideShell.any((p) => path == p || path.startsWith('$p/'));
+  if (!onTop) return router.go(route);
+  // Already showing: a second tap must not stack a second copy.
+  if (router.state.uri.path == path) return;
+  router.push(route);
+}
 
 final routerProvider = Provider<GoRouter>((ref) {
   return GoRouter(
@@ -50,163 +65,179 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (context, state, navigationShell) =>
             _ScaffoldWithNav(navigationShell: navigationShell),
         branches: [
-          StatefulShellBranch(routes: [
-            GoRoute(
-              path: '/',
-              builder: (context, state) => const AssistantScreen(),
-            ),
-          ]),
-          StatefulShellBranch(routes: [
-            GoRoute(
-              path: '/tasks',
-              builder: (context, state) => const TasksScreen(),
-            ),
-          ]),
-          StatefulShellBranch(routes: [
-            GoRoute(
-              path: '/schedule',
-              builder: (context, state) => const ScheduleScreen(),
-            ),
-          ]),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/',
+                builder: (context, state) => const AssistantScreen(),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/tasks',
+                builder: (context, state) => const TasksScreen(),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/schedule',
+                builder: (context, state) => const ScheduleScreen(),
+              ),
+            ],
+          ),
           // The planning board stands on its own rather than hiding behind
           // Tasks or Schedule: deciding when to do the work is its own
           // activity, and it is the screen you return to through the day.
-          StatefulShellBranch(routes: [
-            GoRoute(
-              path: '/plan',
-              builder: (context, state) => const DailyPlanBoardScreen(),
-            ),
-          ]),
-          StatefulShellBranch(routes: [
-            GoRoute(
-              path: '/reminders',
-              builder: (context, state) => const RemindersScreen(),
-            ),
-          ]),
-          StatefulShellBranch(routes: [
-            GoRoute(
-              path: '/browser',
-              builder: (context, state) => const BrowserScreen(),
-            ),
-          ]),
-          StatefulShellBranch(routes: [
-            GoRoute(
-              path: '/settings',
-              builder: (context, state) => const SettingsScreen(),
-              routes: [
-                GoRoute(
-                  path: 'ai-provider',
-                  builder: (context, state) => const AiProviderScreen(),
-                ),
-                GoRoute(
-                  path: 'behaviors',
-                  builder: (context, state) => const BehaviorsScreen(),
-                ),
-                GoRoute(
-                  path: 'activity',
-                  builder: (context, state) => const ToolActivityScreen(),
-                ),
-                GoRoute(
-                  path: 'jobs',
-                  builder: (context, state) => const JobsScreen(),
-                ),
-                GoRoute(
-                  path: 'job-history',
-                  builder: (context, state) => const JobHistoryScreen(),
-                ),
-                GoRoute(
-                  path: 'reliability',
-                  builder: (context, state) => const ReliabilityScreen(),
-                ),
-                GoRoute(
-                  path: 'pending',
-                  builder: (context, state) =>
-                      const PendingApprovalsScreen(),
-                ),
-                GoRoute(
-                  path: 'proactive',
-                  builder: (context, state) =>
-                      const ProactiveSettingsScreen(),
-                ),
-                GoRoute(
-                  path: 'emails',
-                  builder: (context, state) => const EmailsScreen(),
-                ),
-                GoRoute(
-                  path: 'mail-accounts',
-                  builder: (context, state) =>
-                      const MailAccountsScreen(),
-                ),
-                GoRoute(
-                  path: 'chat-apps',
-                  builder: (context, state) => const ChatAppsScreen(),
-                ),
-                GoRoute(
-                  path: 'messages',
-                  builder: (context, state) => const MessagesScreen(),
-                ),
-                GoRoute(
-                  path: 'browser-context',
-                  builder: (context, state) =>
-                      const BrowserContextScreen(),
-                ),
-                GoRoute(
-                  path: 'accounts',
-                  builder: (context, state) => const AccountsScreen(),
-                ),
-                GoRoute(
-                  path: 'business-systems',
-                  builder: (context, state) =>
-                      const BusinessSystemsScreen(),
-                  routes: [
-                    GoRoute(
-                      path: ':id',
-                      builder: (context, state) => BusinessSystemDetailScreen(
-                        connectionId: state.pathParameters['id']!,
-                      ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/plan',
+                builder: (context, state) => const DailyPlanBoardScreen(),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/reminders',
+                builder: (context, state) => const RemindersScreen(),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/browser',
+                builder: (context, state) => const BrowserScreen(),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            routes: [
+              GoRoute(
+                path: '/settings',
+                builder: (context, state) => const SettingsScreen(),
+                routes: [
+                  GoRoute(
+                    path: 'group/:group',
+                    builder: (context, state) => SettingsScreen(
+                      group: SettingsGroup.values
+                          .asNameMap()[state.pathParameters['group']],
                     ),
-                  ],
-                ),
-                GoRoute(
-                  path: 'workflows',
-                  builder: (context, state) => const WorkflowsScreen(),
-                ),
-                GoRoute(
-                  path: 'permissions',
-                  builder: (context, state) => const PermissionsScreen(),
-                ),
-                GoRoute(
-                  path: 'privacy',
-                  builder: (context, state) => const PrivacyScreen(),
-                ),
-                GoRoute(
-                  path: 'memory',
-                  builder: (context, state) => const MemoryScreen(),
-                ),
-                GoRoute(
-                  path: 'voice',
-                  builder: (context, state) => const VoiceSettingsScreen(),
-                ),
-                GoRoute(
-                  path: 'overlay',
-                  builder: (context, state) =>
-                      const OverlaySettingsScreen(),
-                ),
-                GoRoute(
-                  path: 'phone-access',
-                  builder: (context, state) => const PhoneAccessScreen(),
-                ),
-                GoRoute(
-                  path: 'device',
-                  builder: (context, state) => const DeviceAdminScreen(),
-                ),
-                GoRoute(
-                  path: 'audit',
-                  builder: (context, state) => const AuditScreen(),
-                ),
-              ],
-            ),
-          ]),
+                  ),
+                  GoRoute(
+                    path: 'ai-provider',
+                    builder: (context, state) => const AiProviderScreen(),
+                  ),
+                  GoRoute(
+                    path: 'behaviors',
+                    builder: (context, state) => const BehaviorsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'activity',
+                    builder: (context, state) => const ToolActivityScreen(),
+                  ),
+                  GoRoute(
+                    path: 'jobs',
+                    builder: (context, state) => const JobsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'job-history',
+                    builder: (context, state) => const JobHistoryScreen(),
+                  ),
+                  GoRoute(
+                    path: 'reliability',
+                    builder: (context, state) => const ReliabilityScreen(),
+                  ),
+                  GoRoute(
+                    path: 'pending',
+                    builder: (context, state) => const PendingApprovalsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'proactive',
+                    builder: (context, state) =>
+                        const ProactiveSettingsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'emails',
+                    builder: (context, state) => const EmailsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'mail-accounts',
+                    builder: (context, state) => const MailAccountsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'chat-apps',
+                    builder: (context, state) => const ChatAppsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'messages',
+                    builder: (context, state) => const MessagesScreen(),
+                  ),
+                  GoRoute(
+                    path: 'browser-context',
+                    builder: (context, state) => const BrowserContextScreen(),
+                  ),
+                  GoRoute(
+                    path: 'accounts',
+                    builder: (context, state) => const AccountsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'business-systems',
+                    builder: (context, state) => const BusinessSystemsScreen(),
+                    routes: [
+                      GoRoute(
+                        path: ':id',
+                        builder: (context, state) => BusinessSystemDetailScreen(
+                          connectionId: state.pathParameters['id']!,
+                        ),
+                      ),
+                    ],
+                  ),
+                  GoRoute(
+                    path: 'workflows',
+                    builder: (context, state) => const WorkflowsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'permissions',
+                    builder: (context, state) => const PermissionsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'privacy',
+                    builder: (context, state) => const PrivacyScreen(),
+                  ),
+                  GoRoute(
+                    path: 'memory',
+                    builder: (context, state) => const MemoryScreen(),
+                  ),
+                  GoRoute(
+                    path: 'voice',
+                    builder: (context, state) => const VoiceSettingsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'overlay',
+                    builder: (context, state) => const OverlaySettingsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'phone-access',
+                    builder: (context, state) => const PhoneAccessScreen(),
+                  ),
+                  GoRoute(
+                    path: 'device',
+                    builder: (context, state) => const DeviceAdminScreen(),
+                  ),
+                  GoRoute(
+                    path: 'audit',
+                    builder: (context, state) => const AuditScreen(),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ],
       ),
       // Agent-generated screens render outside the shell so the user can
@@ -216,16 +247,14 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (context, state) =>
             DynamicScreenPage(screenKey: state.pathParameters['key']!),
       ),
-      GoRoute(
-        path: '/files',
-        builder: (context, state) => const FilesScreen(),
-      ),
+      GoRoute(path: '/files', builder: (context, state) => const FilesScreen()),
       // Voice transcription lives outside the shell so the editor gets a back
       // button. List -> new / :id editor. `new` is declared before `:id` so
       // it isn't captured as an id.
       GoRoute(
         path: '/transcribe',
-        builder: (context, state) => const TranscriptsListScreen(),
+        builder: (context, state) =>
+            const RecordingsListScreen(showDictated: true),
         routes: [
           GoRoute(
             path: 'new',
@@ -234,7 +263,21 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: ':id',
             builder: (context, state) => TranscribeEditorScreen(
-                transcriptId: state.pathParameters['id']),
+              transcriptId: state.pathParameters['id'],
+            ),
+          ),
+        ],
+      ),
+      // Saved conversations, calls and voice notes. Outside the shell so the
+      // detail screen gets a plain back button, like Transcribe.
+      GoRoute(
+        path: '/recordings',
+        builder: (context, state) => const RecordingsListScreen(),
+        routes: [
+          GoRoute(
+            path: ':id',
+            builder: (context, state) =>
+                RecordingDetailScreen(recordingId: state.pathParameters['id']!),
           ),
         ],
       ),
@@ -251,8 +294,7 @@ class _ScaffoldWithNav extends ConsumerStatefulWidget {
   final StatefulNavigationShell navigationShell;
 
   @override
-  ConsumerState<_ScaffoldWithNav> createState() =>
-      _ScaffoldWithNavState();
+  ConsumerState<_ScaffoldWithNav> createState() => _ScaffoldWithNavState();
 }
 
 class _NavDestination {
@@ -276,20 +318,19 @@ class _ScaffoldWithNavState extends ConsumerState<_ScaffoldWithNav> {
   double _fy = 1.0;
 
   static const _destinations = [
+    _NavDestination(Icons.chat_bubble_outline, Icons.chat_bubble, 'Exa'),
+    _NavDestination(Icons.check_circle_outline, Icons.check_circle, 'Tasks'),
     _NavDestination(
-        Icons.chat_bubble_outline, Icons.chat_bubble, 'Exa'),
-    _NavDestination(
-        Icons.check_circle_outline, Icons.check_circle, 'Tasks'),
-    _NavDestination(
-        Icons.calendar_today_outlined, Icons.calendar_today, 'Schedule'),
+      Icons.calendar_today_outlined,
+      Icons.calendar_today,
+      'Schedule',
+    ),
     // Index 3 - must stay in step with the branch order above; the screens
     // listen on their own index for the revisit refresh.
-    _NavDestination(
-        Icons.view_day_outlined, Icons.view_day, 'Plan'),
+    _NavDestination(Icons.view_day_outlined, Icons.view_day, 'Plan'),
     _NavDestination(Icons.alarm_outlined, Icons.alarm, 'Reminders'),
     _NavDestination(Icons.public_outlined, Icons.public, 'Browser'),
-    _NavDestination(
-        Icons.settings_outlined, Icons.settings, 'Settings'),
+    _NavDestination(Icons.settings_outlined, Icons.settings, 'Settings'),
   ];
 
   @override
@@ -320,7 +361,9 @@ class _ScaffoldWithNavState extends ConsumerState<_ScaffoldWithNav> {
 
   Future<void> _savePosition() async {
     try {
-      await ref.read(settingsRepositoryProvider).setValue(
+      await ref
+          .read(settingsRepositoryProvider)
+          .setValue(
             _positionSettingKey,
             '${_fx.toStringAsFixed(4)},${_fy.toStringAsFixed(4)}',
           );
@@ -354,19 +397,23 @@ class _ScaffoldWithNavState extends ConsumerState<_ScaffoldWithNav> {
       builder: (dialogContext) => AlertDialog(
         title: Text(screen.title),
         content: const Text(
-            'Hide it from this menu and keep it, or delete it for good? '
-            'Either way your tasks, events and files are untouched - this is '
-            'only a view of them.'),
+          'Hide it from this menu and keep it, or delete it for good? '
+          'Either way your tasks, events and files are untouched - this is '
+          'only a view of them.',
+        ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Cancel')),
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
           TextButton(
-              onPressed: () => Navigator.pop(dialogContext, 'hide'),
-              child: const Text('Hide from menu')),
+            onPressed: () => Navigator.pop(dialogContext, 'hide'),
+            child: const Text('Hide from menu'),
+          ),
           FilledButton(
-              onPressed: () => Navigator.pop(dialogContext, 'delete'),
-              child: const Text('Delete')),
+            onPressed: () => Navigator.pop(dialogContext, 'delete'),
+            child: const Text('Delete'),
+          ),
         ],
       ),
     );
@@ -404,10 +451,12 @@ class _ScaffoldWithNavState extends ConsumerState<_ScaffoldWithNav> {
         builder: (context, constraints) {
           final usableW = constraints.maxWidth - _fabSize;
           final usableH = constraints.maxHeight - _fabSize;
-          final x =
-              (_fx * usableW).clamp(_margin, usableW - _margin).toDouble();
-          final y =
-              (_fy * usableH).clamp(_margin, usableH - _margin).toDouble();
+          final x = (_fx * usableW)
+              .clamp(_margin, usableW - _margin)
+              .toDouble();
+          final y = (_fy * usableH)
+              .clamp(_margin, usableH - _margin)
+              .toDouble();
 
           return Stack(
             children: [
@@ -423,9 +472,9 @@ class _ScaffoldWithNavState extends ConsumerState<_ScaffoldWithNav> {
                     onClose: _toggle,
                     onOpenSaved: _openSavedScreen,
                     onRemoveSaved: _confirmRemoveScreen,
-                    onOpenTranscribe: () {
+                    onOpenRecordings: () {
                       _toggle();
-                      context.push('/transcribe');
+                      context.push('/recordings');
                     },
                   ),
                 ),
@@ -435,8 +484,7 @@ class _ScaffoldWithNavState extends ConsumerState<_ScaffoldWithNav> {
                 Positioned(
                   left: x,
                   top: y,
-                  child: _buildCollapsedFab(
-                      usableW: usableW, usableH: usableH),
+                  child: _buildCollapsedFab(usableW: usableW, usableH: usableH),
                 ),
             ],
           );
@@ -453,8 +501,7 @@ class _ScaffoldWithNavState extends ConsumerState<_ScaffoldWithNav> {
   }) {
     // Surface that Exa is still working even when the user is on another tab,
     // so an in-flight turn never looks like it stopped.
-    final thinking =
-        ref.watch(chatControllerProvider.select((s) => s.sending));
+    final thinking = ref.watch(chatControllerProvider.select((s) => s.sending));
 
     return GestureDetector(
       onPanStart: (_) => setState(() => _dragging = true),
@@ -498,8 +545,7 @@ class _ScaffoldWithNavState extends ConsumerState<_ScaffoldWithNav> {
                       height: 50,
                       child: CircularProgressIndicator(
                         strokeWidth: 2.5,
-                        valueColor:
-                            AlwaysStoppedAnimation(Colors.white70),
+                        valueColor: AlwaysStoppedAnimation(Colors.white70),
                       ),
                     ),
                   Icon(
@@ -519,7 +565,7 @@ class _ScaffoldWithNavState extends ConsumerState<_ScaffoldWithNav> {
 
 /// The expanded menu: a full-screen grid launcher with a header and a close
 /// button. Replaces the old floating column. Built-in destinations come
-/// first, then a Transcribe tile, then any Exa-built saved screens.
+/// first, then a Recordings tile, then any Exa-built saved screens.
 class _FullScreenNavMenu extends ConsumerWidget {
   const _FullScreenNavMenu({
     required this.currentIndex,
@@ -528,7 +574,7 @@ class _FullScreenNavMenu extends ConsumerWidget {
     required this.onClose,
     required this.onOpenSaved,
     required this.onRemoveSaved,
-    required this.onOpenTranscribe,
+    required this.onOpenRecordings,
   });
 
   final int currentIndex;
@@ -537,7 +583,7 @@ class _FullScreenNavMenu extends ConsumerWidget {
   final VoidCallback onClose;
   final void Function(DynamicScreen) onOpenSaved;
   final void Function(DynamicScreen) onRemoveSaved;
-  final VoidCallback onOpenTranscribe;
+  final VoidCallback onOpenRecordings;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -556,10 +602,10 @@ class _FullScreenNavMenu extends ConsumerWidget {
           onTap: () => onSelect(i),
         ),
       _NavGridTile(
-        icon: Icons.graphic_eq,
-        label: 'Transcribe',
+        icon: Icons.mic_none,
+        label: 'Recordings',
         selected: false,
-        onTap: onOpenTranscribe,
+        onTap: onOpenRecordings,
       ),
       // Saved Exa-built screens push the /screen/:key route; long-press
       // removes them from the menu.
@@ -664,8 +710,7 @@ class _NavGridTile extends StatelessWidget {
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.labelMedium?.copyWith(
-                  fontWeight:
-                      selected ? FontWeight.bold : FontWeight.normal,
+                  fontWeight: selected ? FontWeight.bold : FontWeight.normal,
                 ),
               ),
             ],

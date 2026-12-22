@@ -334,6 +334,26 @@ history; `AgentTurnResult.wasQuiet` tells the job runner to skip the
 notification too, and to log `JOB_QUIET_RUN`. The run and its summary still
 land in the job history. A chat turn is never suppressed.
 
+Every `agent_task` and `workflow` job also has a **report mode**, kept in its
+schedule rule (`report`, `report_by`) and shown and changed on the Jobs screen:
+
+- `always`: a report or briefing. Its result is posted however dull it is.
+- `when_found`: it watches for something. A run that only looked
+  (`QuietTurn.onlyLooked`: read tools only, nothing made, changed, failed or
+  waiting) is put to the System One model by `FastRouter.taskWorthTelling`,
+  judged against the task's own words. Quiet runs still land in Job history.
+
+`ReportModes.settle` picks the mode once with the System One model, when the job
+is saved or on its next run; a choice of the user's is never replaced. No model,
+no answer, or doubt means the result is posted. The built-in email and chat
+digests count as `when_found`, the daily review as `always`. Decisions are
+recorded under `task_report_mode` and `task_worth_telling`.
+
+WhatsApp's notifications carry no audio for voice notes. If the user grants its
+voice-note folder (Settings > Chat apps), `VoiceNoteCollector` attaches a file to
+a message that announced one, before each transcription pass, and only when the
+pairing by arrival time and length is the only one possible.
+
 **Two different validators run on the answer.** Verification asks *is this
 true?* — claims against evidence. `RelevanceValidator` asks *was this asked
 for?* Every section must map to a required output, an executed action, a

@@ -292,9 +292,17 @@ Reply with ONLY this JSON structure (no prose outside it):
   static bool nothingNeededDoing({
     required CompletionContract contract,
     required AgentExecutionReport report,
-  }) {
-    if (report.toolsCalled.isEmpty) return false;
-    if (!report.toolsCalled.every(housekeepingTools.contains)) return false;
+  }) =>
+      report.toolsCalled.isNotEmpty &&
+      report.toolsCalled.every(housekeepingTools.contains) &&
+      madeNothing(report) &&
+      // A required action left undone or failed is something the reader must
+      // be told about; that is not a quiet turn.
+      contract.actions.every((action) =>
+          !action.required || action.status == ContractItemStatus.completed);
+
+  /// Nothing was made or changed, nothing failed and nothing was warned of.
+  static bool madeNothing(AgentExecutionReport report) {
     if (report.hasFailures || report.hasWarnings) return false;
     if (report.tasksCreated.isNotEmpty ||
         report.eventsCreated.isNotEmpty ||
@@ -304,9 +312,6 @@ Reply with ONLY this JSON structure (no prose outside it):
         report.rulesChanged.isNotEmpty) {
       return false;
     }
-    // A required action left undone or failed is something the reader must
-    // be told about; that is not a quiet turn.
-    return contract.actions.every((action) =>
-        !action.required || action.status == ContractItemStatus.completed);
+    return true;
   }
 }

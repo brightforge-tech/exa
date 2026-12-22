@@ -64,11 +64,28 @@ android {
     // does not depend on (see ExaNotificationListener.messageEntries).
     // The keyword-spotting model, read by WakeWordService from assets/kws.
     sourceSets["main"].assets.srcDir(sherpaAssets)
-    // Stored, not deflated: the models barely compress (Parakeet's int8
+    // Stored, not deflated: the models barely compress (int8
     // weights least of all), and a stored asset loads without first being
     // inflated into memory.
     androidResources {
         noCompress += "onnx"
+    }
+
+    // flutter_gemma ships every MediaPipe and RAG library it can wrap. Exa
+    // only runs language models with it, so image generation, vision tasks,
+    // embeddings and the vector store are ~90 MB nothing here ever loads.
+    packaging {
+        jniLibs {
+            excludes += listOf(
+                "**/libmediapipe_tasks_vision_jni.so",
+                "**/libmediapipe_tasks_vision_image_generator_jni.so",
+                "**/libimagegenerator_gpu.so",
+                "**/libgemma_embedding_model_jni.so",
+                "**/libgecko_embedding_model_jni.so",
+                "**/libtext_chunker_jni.so",
+                "**/libsqlite_vector_store_jni.so",
+            )
+        }
     }
 
     testOptions {

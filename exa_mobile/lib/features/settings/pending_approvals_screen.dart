@@ -15,11 +15,13 @@ import '../../shared/widgets/exa_empty_state.dart';
 
 final pendingApprovalsProvider =
     FutureProvider.autoDispose<List<PendingCalendarEvent>>(
-        (ref) => ref.watch(pendingCalendarRepositoryProvider).recent());
+      (ref) => ref.watch(pendingCalendarRepositoryProvider).recent(),
+    );
 
 /// Everything Exa wants to do and is waiting on a yes for.
-final waitingApprovalsProvider = FutureProvider.autoDispose<List<Approval>>(
-    (ref) async {
+final waitingApprovalsProvider = FutureProvider.autoDispose<List<Approval>>((
+  ref,
+) async {
   final approvals = ref.watch(approvalRepositoryProvider);
   // Out-of-date plans should not sit in the queue looking current.
   await approvals.expireDue();
@@ -27,13 +29,15 @@ final waitingApprovalsProvider = FutureProvider.autoDispose<List<Approval>>(
 });
 
 final decidedApprovalsProvider = FutureProvider.autoDispose<List<Approval>>(
-    (ref) => ref.watch(approvalRepositoryProvider).listDecided(limit: 15));
+  (ref) => ref.watch(approvalRepositoryProvider).listDecided(limit: 15),
+);
 
 /// The badge count: Exa's proposals plus phone-calendar writes.
 final pendingApprovalCountProvider = FutureProvider.autoDispose<int>(
-    (ref) async =>
-        await ref.watch(pendingCalendarRepositoryProvider).pendingCount() +
-        await ref.watch(approvalRepositoryProvider).waitingCount());
+  (ref) async =>
+      await ref.watch(pendingCalendarRepositoryProvider).pendingCount() +
+      await ref.watch(approvalRepositoryProvider).waitingCount(),
+);
 
 void _refreshApprovals(WidgetRef ref) => ref
   ..invalidate(pendingApprovalsProvider)
@@ -65,18 +69,22 @@ class _PendingApprovalsScreenState
     try {
       final result = await ref.read(brainPassProvider).run(force: true);
       final found = result.insightsAdded + result.approvalsAdded;
-      messenger.showSnackBar(SnackBar(
-        content: Text(!result.ran
-            ? switch (result.skippedBecause) {
-                'scheduled_run' || 'job_due' =>
-                  'A scheduled job is running. Exa will think after it.',
-                'locked' => 'Exa is already thinking.',
-                _ => 'Exa is busy right now. Try again in a moment.',
-              }
-            : found == 0
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            !result.ran
+                ? switch (result.skippedBecause) {
+                    'scheduled_run' || 'job_due' =>
+                      'A scheduled job is running. Exa will think after it.',
+                    'locked' => 'Exa is already thinking.',
+                    _ => 'Exa is busy right now. Try again in a moment.',
+                  }
+                : found == 0
                 ? 'Nothing new worth raising.'
-                : 'Exa added $found new item${found == 1 ? '' : 's'}.'),
-      ));
+                : 'Exa added $found new item${found == 1 ? '' : 's'}.',
+          ),
+        ),
+      );
     } catch (e) {
       messenger.showSnackBar(SnackBar(content: Text('Could not think: $e')));
     } finally {
@@ -99,9 +107,10 @@ class _PendingApprovalsScreenState
               ? const Padding(
                   padding: EdgeInsets.all(16),
                   child: SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(strokeWidth: 2)),
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
                 )
               : IconButton(
                   tooltip: 'Think now',
@@ -144,8 +153,10 @@ class _PendingApprovalsScreenState
                 if (decided.isNotEmpty) ...[
                   Padding(
                     padding: const EdgeInsets.fromLTRB(4, 16, 4, 6),
-                    child: Text('Recently decided',
-                        style: Theme.of(context).textTheme.titleSmall),
+                    child: Text(
+                      'Recently decided',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
                   ),
                   for (final item in decided) _DecidedTile(approval: item),
                 ],
@@ -173,10 +184,11 @@ class _ProposalCardState extends ConsumerState<_ProposalCard> {
   Approval get approval => widget.approval;
 
   IconData get _icon => switch (approval.source) {
-        Approval.sourcePlanner => Icons.view_day_outlined,
-        Approval.sourceWatchSetup => Icons.visibility_outlined,
-        _ => Icons.auto_awesome_outlined,
-      };
+    Approval.sourceRecording => Icons.assignment_outlined,
+    Approval.sourcePlanner => Icons.view_day_outlined,
+    Approval.sourceWatchSetup => Icons.visibility_outlined,
+    _ => Icons.auto_awesome_outlined,
+  };
 
   Future<bool> _confirm(String title, String message, String yes) async =>
       await showDialog<bool>(
@@ -186,11 +198,13 @@ class _ProposalCardState extends ConsumerState<_ProposalCard> {
           content: Text(message),
           actions: [
             TextButton(
-                onPressed: () => Navigator.pop(context, false),
-                child: const Text('Cancel')),
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
             FilledButton(
-                onPressed: () => Navigator.pop(context, true),
-                child: Text(yes)),
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(yes),
+            ),
           ],
         ),
       ) ??
@@ -203,19 +217,21 @@ class _ProposalCardState extends ConsumerState<_ProposalCard> {
     // whatever the autonomy setting.
     if (approval.externalContent &&
         !await _confirm(
-            'Based on outside content',
-            'This was suggested from information written by someone outside '
-                'the app (an email, or a record in a system you have not '
-                'marked trusted). Check the details before going ahead.',
-            'Do it')) {
+          'Based on outside content',
+          'This was suggested from information written by someone outside '
+              'the app (an email, or a record in a system you have not '
+              'marked trusted). Check the details before going ahead.',
+          'Do it',
+        )) {
       return;
     }
     if (approval.status == Approval.statusStale &&
         !await _confirm(
-            'This may not be needed',
-            'What this was suggested for has changed since (for example the '
-                'task was done). Do it anyway?',
-            'Do it anyway')) {
+          'This may not be needed',
+          'What this was suggested for has changed since (for example the '
+              'task was done). Do it anyway?',
+          'Do it anyway',
+        )) {
       return;
     }
     setState(() => _busy = true);
@@ -240,11 +256,13 @@ class _ProposalCardState extends ConsumerState<_ProposalCard> {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Cancel')),
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
           FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Dismiss')),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Dismiss'),
+          ),
         ],
       ),
     );
@@ -259,8 +277,9 @@ class _ProposalCardState extends ConsumerState<_ProposalCard> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final muted = theme.textTheme.bodySmall
-        ?.copyWith(color: ExaColors.textSecondary);
+    final muted = theme.textTheme.bodySmall?.copyWith(
+      color: ExaColors.textSecondary,
+    );
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
       child: Padding(
@@ -273,8 +292,10 @@ class _ProposalCardState extends ConsumerState<_ProposalCard> {
                 Icon(_icon, size: 18, color: ExaColors.spark),
                 const SizedBox(width: 8),
                 Expanded(
-                  child:
-                      Text(approval.title, style: theme.textTheme.titleMedium),
+                  child: Text(
+                    approval.title,
+                    style: theme.textTheme.titleMedium,
+                  ),
                 ),
                 if (approval.status == Approval.statusStale)
                   const _StatusChip(status: 'May not be needed'),
@@ -288,13 +309,19 @@ class _ProposalCardState extends ConsumerState<_ProposalCard> {
               const SizedBox(height: 8),
               Row(
                 children: [
-                  const Icon(Icons.info_outline,
-                      size: 16, color: ExaColors.warning),
+                  const Icon(
+                    Icons.info_outline,
+                    size: 16,
+                    color: ExaColors.warning,
+                  ),
                   const SizedBox(width: 6),
                   Expanded(
-                    child: Text('Based on content from outside the app',
-                        style: theme.textTheme.bodySmall
-                            ?.copyWith(color: ExaColors.warning)),
+                    child: Text(
+                      'Based on content from outside the app',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: ExaColors.warning,
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -317,13 +344,15 @@ class _ProposalCardState extends ConsumerState<_ProposalCard> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(action.label ??
-                              ToolLabels.describe(action.tool)),
+                          Text(
+                            action.label ?? ToolLabels.describe(action.tool),
+                          ),
                           Text(
                             '${action.tool} ${jsonEncode(action.input)}',
                             style: theme.textTheme.bodySmall?.copyWith(
-                                fontFamily: 'monospace',
-                                color: ExaColors.textTertiary),
+                              fontFamily: 'monospace',
+                              color: ExaColors.textTertiary,
+                            ),
                           ),
                         ],
                       ),
@@ -350,7 +379,8 @@ class _ProposalCardState extends ConsumerState<_ProposalCard> {
                       ? const SizedBox(
                           width: 16,
                           height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2))
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
                       : const Icon(Icons.check, size: 18),
                   label: const Text('Approve'),
                   onPressed: _busy ? null : _approve,
@@ -385,11 +415,13 @@ class _DecidedTile extends StatelessWidget {
       dense: true,
       contentPadding: const EdgeInsets.symmetric(horizontal: 4),
       title: Text(approval.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-      subtitle: Text([
-        when,
-        if (approval.errorMessage != null) approval.errorMessage!,
-        if (approval.dismissReason != null) '"${approval.dismissReason}"',
-      ].where((s) => s.isNotEmpty).join(' · ')),
+      subtitle: Text(
+        [
+          when,
+          if (approval.errorMessage != null) approval.errorMessage!,
+          if (approval.dismissReason != null) '"${approval.dismissReason}"',
+        ].where((s) => s.isNotEmpty).join(' · '),
+      ),
       trailing: _StatusChip(status: label),
     );
   }
@@ -415,35 +447,48 @@ class _ApprovalCard extends ConsumerWidget {
           children: [
             Row(
               children: [
-                const Icon(Icons.event_outlined,
-                    size: 18, color: ExaColors.spark),
+                const Icon(
+                  Icons.event_outlined,
+                  size: 18,
+                  color: ExaColors.spark,
+                ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(item.title,
-                      style: theme.textTheme.titleMedium),
+                  child: Text(item.title, style: theme.textTheme.titleMedium),
                 ),
-                if (!pending)
-                  _StatusChip(status: item.status),
+                if (!pending) _StatusChip(status: item.status),
               ],
             ),
             const SizedBox(height: 6),
-            Text('Add to phone calendar · $when',
-                style: theme.textTheme.bodySmall
-                    ?.copyWith(color: ExaColors.textSecondary)),
+            Text(
+              'Add to phone calendar · $when',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: ExaColors.textSecondary,
+              ),
+            ),
             if (item.location?.isNotEmpty == true)
-              Text(item.location!,
-                  style: theme.textTheme.bodySmall
-                      ?.copyWith(color: ExaColors.textSecondary)),
+              Text(
+                item.location!,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: ExaColors.textSecondary,
+                ),
+              ),
             if (item.description?.isNotEmpty == true) ...[
               const SizedBox(height: 6),
-              Text(item.description!,
-                  maxLines: 3, overflow: TextOverflow.ellipsis),
+              Text(
+                item.description!,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+              ),
             ],
             if (item.errorMessage != null) ...[
               const SizedBox(height: 6),
-              Text(item.errorMessage!,
-                  style: theme.textTheme.bodySmall
-                      ?.copyWith(color: ExaColors.error)),
+              Text(
+                item.errorMessage!,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: ExaColors.error,
+                ),
+              ),
             ],
             if (pending) ...[
               const SizedBox(height: 10),
@@ -473,37 +518,38 @@ class _ApprovalCard extends ConsumerWidget {
     final messenger = ScaffoldMessenger.of(context);
     final repo = ref.read(pendingCalendarRepositoryProvider);
     try {
-      final eventId =
-          await ref.read(deviceCalendarServiceProvider).createEvent(
-                title: item.title,
-                startAt: item.startAt,
-                endAt: item.endAt,
-                location: item.location,
-                description: item.description,
-              );
+      final eventId = await ref
+          .read(deviceCalendarServiceProvider)
+          .createEvent(
+            title: item.title,
+            startAt: item.startAt,
+            endAt: item.endAt,
+            location: item.location,
+            description: item.description,
+          );
       await repo.markApproved(item.id, externalEventId: eventId);
-      await ref.read(auditRepositoryProvider).log(
-        'user',
-        'calendar_event_approved',
-        detail: {'title': item.title},
+      await ref
+          .read(auditRepositoryProvider)
+          .log(
+            'user',
+            'calendar_event_approved',
+            detail: {'title': item.title},
+          );
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Added to your phone calendar.')),
       );
-      messenger.showSnackBar(const SnackBar(
-          content: Text('Added to your phone calendar.')));
     } catch (e) {
       await repo.markFailed(item.id, '$e');
-      messenger.showSnackBar(
-          SnackBar(content: Text('Could not add it: $e')));
+      messenger.showSnackBar(SnackBar(content: Text('Could not add it: $e')));
     }
     _refreshApprovals(ref);
   }
 
   Future<void> _reject(BuildContext context, WidgetRef ref) async {
     await ref.read(pendingCalendarRepositoryProvider).markRejected(item.id);
-    await ref.read(auditRepositoryProvider).log(
-      'user',
-      'calendar_event_rejected',
-      detail: {'title': item.title},
-    );
+    await ref
+        .read(auditRepositoryProvider)
+        .log('user', 'calendar_event_rejected', detail: {'title': item.title});
     _refreshApprovals(ref);
   }
 }
@@ -527,11 +573,10 @@ class _StatusChip extends StatelessWidget {
         color: color.withValues(alpha: 0.15),
         borderRadius: BorderRadius.circular(8),
       ),
-      child: Text(status,
-          style: Theme.of(context)
-              .textTheme
-              .labelSmall
-              ?.copyWith(color: color)),
+      child: Text(
+        status,
+        style: Theme.of(context).textTheme.labelSmall?.copyWith(color: color),
+      ),
     );
   }
 }

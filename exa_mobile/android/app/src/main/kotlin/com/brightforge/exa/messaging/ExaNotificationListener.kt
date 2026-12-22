@@ -417,6 +417,9 @@ class ExaNotificationListener : NotificationListenerService() {
                         )
                     } else {
                         put("media_unreadable", 1)
+                        if (candidate.mimeType?.startsWith("audio/") == true) {
+                            put("media_kind", "audio")
+                        }
                     }
                 }
                 Log.i(

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:intl/intl.dart';
 
 import '../../agent/behaviors/behavior_context.dart';
+import '../../features/transcribe/transcript_analysis.dart';
 import '../../agent/behaviors/behavior_triggers.dart';
 import '../../agent/behaviors/notification_policy.dart';
 import '../../agent/behaviors/output_validator.dart';
@@ -17,10 +18,12 @@ import '../../agent/tools/tool_failure.dart';
 import '../../agent/behaviors/trigger_firing_ledger.dart';
 import '../service_circuit_breaker.dart';
 import '../../data/repositories/agent_activity_repository.dart';
+import '../../data/repositories/approval_repository.dart';
 import '../../data/database/app_database.dart';
 import '../../data/models/agent_behavior.dart';
 import '../../data/models/browser_context_item.dart';
 import '../../data/models/email_item.dart';
+import '../../data/models/recording.dart';
 import '../../data/models/scheduled_job.dart';
 import '../../agent/security/capability_policy.dart';
 import '../../data/repositories/behavior_repository.dart';
@@ -30,6 +33,7 @@ import '../../data/repositories/chat_repository.dart';
 import '../../data/repositories/email_repository.dart';
 import '../../data/repositories/inbound_media_repository.dart';
 import '../../data/repositories/inbound_message_repository.dart';
+import '../../data/repositories/recording_repository.dart';
 import '../../data/repositories/job_repository.dart';
 import '../../data/repositories/mail_account_repository.dart';
 import '../../data/repositories/reminder_repository.dart';
@@ -45,9 +49,15 @@ import '../calendar/device_calendar_service.dart';
 import '../mail/mail_service.dart';
 import '../messaging/message_ingest_service.dart';
 import '../notifications/notification_service.dart';
+import '../recordings/recording_alerts.dart';
+import '../recordings/recording_followup_service.dart';
+import '../recordings/recording_ingest_service.dart';
+import '../recordings/recording_spool.dart';
 import '../transcription/audio_transcriber.dart';
+import '../transcription/parakeet_transcriber.dart';
 import '../voice/follow_ups.dart';
 import '../ai_client/model_calls.dart';
+import 'report_modes.dart';
 
 /// Executes scheduled jobs. Runs both in the foreground ("Run now") and in
 /// the WorkManager background isolate (periodic tick).
@@ -58,21 +68,23 @@ class JobRunner {
     ClaudeClient? claudeClient,
     AudioTranscriber? audioTranscriber,
     this.orchestratorFactory,
-  })  : jobs = JobRepository(database),
-        tasks = TaskRepository(database),
-        schedule = ScheduleRepository(database),
-        reminders = ReminderRepository(database),
-        browserContext = BrowserContextRepository(database),
-        emails = EmailRepository(database),
-        chat = ChatRepository(database),
-        settings = SettingsRepository(database),
-        behaviors = BehaviorRepository(database),
-        diagnostics = DiagnosticsRepository(database),
-        claude = claudeClient ?? ClaudeClient(),
-        circuits = ServiceCircuitBreaker(database),
-        _db = database {
+  }) : jobs = JobRepository(database),
+       tasks = TaskRepository(database),
+       schedule = ScheduleRepository(database),
+       reminders = ReminderRepository(database),
+       browserContext = BrowserContextRepository(database),
+       emails = EmailRepository(database),
+       chat = ChatRepository(database),
+       settings = SettingsRepository(database),
+       behaviors = BehaviorRepository(database),
+       diagnostics = DiagnosticsRepository(database),
+       claude = claudeClient ?? ClaudeClient(),
+       circuits = ServiceCircuitBreaker(database),
+       _db = database {
     mail = MailService(
-        accounts: MailAccountRepository(database), emails: emails);
+      accounts: MailAccountRepository(database),
+      emails: emails,
+    );
     // One media lifecycle owner, here as everywhere else: the drain stores
     // media rows through the message repository, the transcription pass reads
     // them through the same object, and the messages the digest scopes are
@@ -82,12 +94,45 @@ class JobRunner {
     // The job's own transcriber, reading the endpoint from settings at call
     // time like every other local client here. Injectable because the pass it
     // serves is tested against a recorded HTTP client, not a live server.
-    transcriber = audioTranscriber ?? OpenAiAudioTranscriber(settings: settings);
+    transcriber =
+        audioTranscriber ??
+        FallbackAudioTranscriber(
+          primary: ParakeetAudioTranscriber(),
+          fallback: OpenAiAudioTranscriber(settings: settings),
+        );
     messageIngest = MessageIngestService(
       messages: chatMessages,
       media: chatMedia,
       settings: settings,
       audioTranscriber: transcriber,
+    );
+    recordingRepository = RecordingRepository(database);
+    recordingIngest = RecordingIngestService(
+      recordings: recordingRepository,
+      spool: RecordingSpoolReader(settings: settings),
+      settings: settings,
+      media: chatMedia,
+      messages: chatMessages,
+    );
+    final approvals = ApprovalRepository(database);
+    recordingFollowup = RecordingFollowupService(
+      recordings: recordingRepository,
+      transcriber: audioTranscriber == null
+          ? transcriber
+          : FallbackAudioTranscriber(
+              primary: ParakeetAudioTranscriber(),
+              fallback: transcriber,
+            ),
+      approvals: approvals,
+      settings: settings,
+      media: chatMedia,
+      extractTasks: _extractRecordingTasks,
+      onProposals: (recording, proposed) => sendTaskProposalsAlert(
+        notifications: notifications,
+        approvals: approvals,
+        recording: recording,
+        proposed: proposed,
+      ),
     );
     deviceCalendar = DeviceCalendarService(schedule: schedule);
   }
@@ -127,6 +172,9 @@ class JobRunner {
   final ClaudeClient claude;
   late final MailService mail;
   late final MessageIngestService messageIngest;
+  late final RecordingRepository recordingRepository;
+  late final RecordingIngestService recordingIngest;
+  late final RecordingFollowupService recordingFollowup;
 
   /// The file-audio capability the chat-sync job runs after its drain. Held
   /// here so the wiring is visible from the job that uses it; the pass itself
@@ -188,7 +236,8 @@ class JobRunner {
           final left = due.length - i;
           await diagnostics.record(
             code: 'JOB_DEFERRED_NO_TIME',
-            message: "'${job.name}'"
+            message:
+                "'${job.name}'"
                 "${left > 1 ? ' and ${left - 1} more' : ''} left for the "
                 'next wake-up: this background run has used the time '
                 'Android gives a worker.',
@@ -197,8 +246,11 @@ class JobRunner {
           break;
         }
       }
-      final outcome = await runJob(job,
-          triggerSource: triggerSource, timeLimit: timeLimit);
+      final outcome = await runJob(
+        job,
+        triggerSource: triggerSource,
+        timeLimit: timeLimit,
+      );
       if (!outcome.wasSkipped) executed++;
     }
     return executed;
@@ -216,17 +268,16 @@ class JobRunner {
   /// wake-up; one already [conversationGrace] late runs regardless.
   Future<bool> _yieldsToConversation(ScheduledJob job) async {
     final dueAt = job.nextRunAt;
-    if (dueAt != null &&
-        DateTime.now().difference(dueAt) > conversationGrace) {
+    if (dueAt != null && DateTime.now().difference(dueAt) > conversationGrace) {
       return false;
     }
     final claims = await AgentActivityRepository(_db).liveClaims();
-    final talking =
-        claims.any((c) => c.surface == ActivitySurface.interactive);
+    final talking = claims.any((c) => c.surface == ActivitySurface.interactive);
     if (!talking) return false;
     await diagnostics.record(
       code: 'JOB_DEFERRED_CONVERSATION',
-      message: "'${job.name}' waits for the next wake-up: you were talking "
+      message:
+          "'${job.name}' waits for the next wake-up: you were talking "
           'to Exa, and the answer would have queued behind it on the AI '
           'server.',
       context: {'job_id': job.id},
@@ -243,7 +294,8 @@ class JobRunner {
       final name = entry.job?.name ?? 'a deleted job';
       await diagnostics.warn(
         code: 'JOB_RUN_INTERRUPTED',
-        message: "${entry.count} run(s) of '$name' were stopped by the "
+        message:
+            "${entry.count} run(s) of '$name' were stopped by the "
             'system before they finished and have been closed out. They '
             'are retried; a run that needs more time than it is allowed is '
             'cut off and recorded rather than killed.',
@@ -284,7 +336,8 @@ class JobRunner {
     if (run == null) {
       await diagnostics.record(
         code: 'JOB_RUN_SKIPPED_DUPLICATE',
-        message: "Skipped '${job.name}': this occurrence is already "
+        message:
+            "Skipped '${job.name}': this occurrence is already "
             'claimed or finished.',
         context: {'job_id': job.id, 'trigger': triggerSource},
       );
@@ -319,8 +372,9 @@ class JobRunner {
         'email_sync' => _runEmailSync(job),
         'message_sync' => _runMessageSync(job),
         'calendar_sync' => _runCalendarSync(job),
-        _ => Future<String>.error(UnsupportedError(
-            "Job type '${job.jobType}' is not supported yet")),
+        _ => Future<String>.error(
+          UnsupportedError("Job type '${job.jobType}' is not supported yet"),
+        ),
       };
       // A hung network call must not hold the lease forever, and a run
       // that would outlive the worker's budget is cut off here - where it
@@ -335,11 +389,11 @@ class JobRunner {
       final reason = !timedOut
           ? '$e'
           : cutShort
-              ? 'Ran out of background time: this run had '
-                  '${_minutesAndSeconds(timeout)} left of what a background '
-                  'run is allowed, and needed more. It is retried on the '
-                  'next wake-up.'
-              : 'Took longer than its ${timeout.inMinutes}-minute limit.';
+          ? 'Ran out of background time: this run had '
+                '${_minutesAndSeconds(timeout)} left of what a background '
+                'run is allowed, and needed more. It is retried on the '
+                'next wake-up.'
+          : 'Took longer than its ${timeout.inMinutes}-minute limit.';
       final retryAt = await jobs.failRun(
         run.id,
         attempt: run.attempt,
@@ -349,7 +403,8 @@ class JobRunner {
       );
       await diagnostics.warn(
         code: code,
-        message: "Job '${job.name}' failed on attempt ${run.attempt} of "
+        message:
+            "Job '${job.name}' failed on attempt ${run.attempt} of "
             '${job.maxAttempts}: $reason',
         context: {
           'job_id': job.id,
@@ -373,7 +428,8 @@ class JobRunner {
         await _notify(
           id: _healthNotificationId(job.id),
           title: "'${job.name}' isn't running",
-          body: 'It failed ${job.maxAttempts} times and has been paused '
+          body:
+              'It failed ${job.maxAttempts} times and has been paused '
               'until its next scheduled run. Open Job history for details.',
           route: '/settings/jobs',
           channel: NotificationPolicy.channelSystemHealth,
@@ -387,9 +443,8 @@ class JobRunner {
     }
   }
 
-  static String _minutesAndSeconds(Duration d) => d.inMinutes >= 2
-      ? '${d.inMinutes} minutes'
-      : '${d.inSeconds} seconds';
+  static String _minutesAndSeconds(Duration d) =>
+      d.inMinutes >= 2 ? '${d.inMinutes} minutes' : '${d.inSeconds} seconds';
 
   /// Told each job as it starts, for a host that shows what it is doing.
   Future<void> Function(ScheduledJob job)? onJobStarting;
@@ -461,10 +516,13 @@ class JobRunner {
   Future<String> _runDailyReview() async {
     // Captured before the turn so the same close-out the deterministic path
     // has always done also applies when the agent runs the review.
-    final batch =
-        (await emails.undigested()).map((email) => email.id).toList();
-    final summary = await _runAgentTurn(dailyReviewPrompt,
-        title: 'Your daily review', notificationId: 90002);
+    final batch = (await emails.undigested()).map((email) => email.id).toList();
+    final summary = await _runAgentTurn(
+      dailyReviewPrompt,
+      title: 'Your daily review',
+      notificationId: 90002,
+      alwaysReport: true,
+    );
     if (summary == null) return _runDailySummary(useAi: true);
     await _closeOutDigestedBatch(batch, source: 'Your daily review');
     return summary;
@@ -478,8 +536,9 @@ class JobRunner {
     final instructions = job.description?.trim() ?? '';
     if (instructions.isEmpty) {
       throw StateError(
-          'This job has no instructions. Open it and describe what Exa '
-          'should do when it runs.');
+        'This job has no instructions. Open it and describe what Exa '
+        'should do when it runs.',
+      );
     }
     final nothingNew = await _nothingWaitingFor(job);
     if (nothingNew != null) return nothingNew;
@@ -497,12 +556,16 @@ class JobRunner {
         // Untranscribed notes still reach the model as their honest note.
       }
     }
-    final summary = await _runAgentTurn(instructions, title: job.name,
-        job: job);
+    final summary = await _runAgentTurn(
+      instructions,
+      title: job.name,
+      job: job,
+    );
     if (summary == null) {
       throw StateError(
-          'No AI provider is available for background runs. Add an API key '
-          'or a local endpoint in Settings > AI provider.');
+        'No AI provider is available for background runs. Add an API key '
+        'or a local endpoint in Settings > AI provider.',
+      );
     }
     return summary;
   }
@@ -520,16 +583,17 @@ class JobRunner {
     final name = job.workflowName;
     if (name == null) {
       throw StateError(
-          'This job does not say which workflow to run. Edit it and pick '
-          'one.');
+        'This job does not say which workflow to run. Edit it and pick '
+        'one.',
+      );
     }
-    final workflow =
-        await WorkflowSkillRepository(_db).getLatestByName(name);
+    final workflow = await WorkflowSkillRepository(_db).getLatestByName(name);
     if (workflow == null) {
       throw StateError(
-          "The workflow '${name.replaceAll('_', ' ')}' no longer exists or "
-          'is switched off (Settings > Workflows). Re-create it, or delete '
-          'this job.');
+        "The workflow '${name.replaceAll('_', ' ')}' no longer exists or "
+        'is switched off (Settings > Workflows). Re-create it, or delete '
+        'this job.',
+      );
     }
     // A workflow edited after the job was scheduled may have gained a step
     // the job has no grant for. The run still goes ahead - that step is
@@ -537,11 +601,13 @@ class JobRunner {
     // when a job misbehaves.
     final plan = await WorkflowGrantPlan.of(workflow);
     final missing = plan.missingFrom(
-        JobPermissions.decode(job.permissionsJson).outboundGrants);
+      JobPermissions.decode(job.permissionsJson).outboundGrants,
+    );
     if (missing.isNotEmpty) {
       await diagnostics.warn(
         code: 'WORKFLOW_JOB_MISSING_GRANT',
-        message: "'${job.name}' runs a workflow that now needs "
+        message:
+            "'${job.name}' runs a workflow that now needs "
             '${missing.join(', ')}, which this job was not granted. Those '
             'steps will be skipped until the job is saved again on the Jobs '
             'screen, which grants what the workflow now uses.',
@@ -553,12 +619,14 @@ class JobRunner {
       '${workflow.description}',
       title: job.name,
       job: job,
+      task: workflow.description,
       workflowName: name,
     );
     if (summary == null) {
       throw StateError(
-          'No AI provider is available for background runs. Add an API key '
-          'or a local endpoint in Settings > AI provider.');
+        'No AI provider is available for background runs. Add an API key '
+        'or a local endpoint in Settings > AI provider.',
+      );
     }
     return summary;
   }
@@ -574,9 +642,10 @@ class JobRunner {
         allowed.contains('sync_messages')) {
       return true;
     }
-    return RegExp(r'\b(chats?|messages?|whatsapp|voice notes?)\b',
-            caseSensitive: false)
-        .hasMatch(job.description ?? '');
+    return RegExp(
+      r'\b(chats?|messages?|whatsapp|voice notes?)\b',
+      caseSensitive: false,
+    ).hasMatch(job.description ?? '');
   }
 
   /// The result of a run that had nothing to work on, or null when the job
@@ -618,7 +687,8 @@ class JobRunner {
     if (waiting > 0) return null;
     await diagnostics.record(
       code: 'JOB_NOTHING_WAITING',
-      message: "'${job.name}' found nothing new in ${checked.join(' or ')}, "
+      message:
+          "'${job.name}' found nothing new in ${checked.join(' or ')}, "
           'so the model was not woken for it.',
       context: {'job_id': job.id, 'only_if': job.onlyIf},
     );
@@ -637,6 +707,11 @@ class JobRunner {
   /// orchestrator wired, no capable provider - on-device models cannot run
   /// in the background isolate - or the turn failed outright), leaving the
   /// caller to decide between a fallback and a failure.
+  ///
+  /// Whether an uneventful result is told: a [job] of the user's own goes by
+  /// its report mode, judged on [task] (default: [prompt]). The built-in runs
+  /// say it themselves with [alwaysReport] or [watchTask] - see
+  /// [AgentOrchestrator.run].
   Future<String?> _runAgentTurn(
     String prompt, {
     required String title,
@@ -644,12 +719,16 @@ class JobRunner {
     ScheduledJob? job,
     String? reasoningEffort,
     String? workflowName,
+    bool alwaysReport = false,
+    String? watchTask,
+    String? task,
   }) async {
     final orchestrate = orchestratorFactory;
     if (orchestrate == null) {
       await diagnostics.warn(
         code: 'JOB_NO_ORCHESTRATOR',
-        message: 'No agent stack is wired into this runner, so '
+        message:
+            'No agent stack is wired into this runner, so '
             "'$title' could not run as an agent turn.",
       );
       return null;
@@ -658,7 +737,8 @@ class JobRunner {
     if (!await _agentTurnAvailable()) {
       await diagnostics.warn(
         code: 'JOB_NO_PROVIDER',
-        message: "No usable AI provider for '$title' in the background "
+        message:
+            "No usable AI provider for '$title' in the background "
             '(on-device models cannot run in a background isolate).',
         context: {'title': title},
       );
@@ -670,15 +750,29 @@ class JobRunner {
       // server's default (medium) spends most of the run deliberating over
       // which message is a task. Every request in the turn - routing, the
       // tool loop, repair - is asked to think less.
+      final orchestrator = orchestrate();
+      if (job != null) {
+        final about = task ?? prompt;
+        final mode = await ReportModes.settle(
+          job,
+          router: orchestrator.fastRouter,
+          jobs: jobs,
+          task: about,
+        );
+        alwaysReport = mode == ScheduledJob.reportAlways;
+        watchTask = mode == ScheduledJob.reportWhenFound ? about : null;
+      }
       final result = await ReasoningEffort.run(
         reasoningEffort,
-        () => orchestrate().run(
+        () => orchestrator.run(
           prompt,
           persistUserMessage: false,
           unattended: true,
           // A run that found nothing new (every 5 minutes, say) is not worth
           // a chat card; the job history still records what it found.
           suppressQuietChatMessage: true,
+          alwaysReport: alwaysReport,
+          watchTask: watchTask,
           behaviorSurface: BehaviorSurface.scheduledJob,
           jobPermissions: JobPermissions.decode(job?.permissionsJson),
           jobId: job?.id,
@@ -716,7 +810,8 @@ class JobRunner {
         // its summary still land in the job history.
         await diagnostics.record(
           code: 'JOB_QUIET_RUN',
-          message: "'$title' found nothing new, so no chat card or "
+          message:
+              "'$title' found nothing worth telling, so no chat card or "
               'notification was posted.',
           context: {'title': title, if (job != null) 'job_id': job.id},
         );
@@ -839,7 +934,8 @@ class JobRunner {
     // Check the trigger types explicitly: safety rules are never filtered
     // out, so a non-empty context alone would not mean the user asked to
     // hear about these jobs.
-    final wantsReport = rules.ofType('summary_rule').isNotEmpty ||
+    final wantsReport =
+        rules.ofType('summary_rule').isNotEmpty ||
         rules.ofType('notification_rule').isNotEmpty;
     if (!wantsReport) return summary;
 
@@ -858,8 +954,11 @@ class JobRunner {
       body: _clipForNotification(report),
       route: '/',
     );
-    await chat.append('assistant', report,
-        meta: {'source': 'scheduled_job', 'job_title': job.name});
+    await chat.append(
+      'assistant',
+      report,
+      meta: {'source': 'scheduled_job', 'job_title': job.name},
+    );
     return report;
   }
 
@@ -870,10 +969,12 @@ class JobRunner {
   Future<bool> _alreadyReported(ScheduledJob job, String summary) async {
     try {
       final recent = await jobs.listRuns(job.id, limit: 3);
-      return recent.any((run) =>
-          run.status == JobRun.statusSuccess &&
-          run.resultSummary != null &&
-          run.resultSummary!.startsWith(summary));
+      return recent.any(
+        (run) =>
+            run.status == JobRun.statusSuccess &&
+            run.resultSummary != null &&
+            run.resultSummary!.startsWith(summary),
+      );
     } catch (_) {
       return false;
     }
@@ -906,7 +1007,8 @@ class JobRunner {
     if (missed.isEmpty) return;
     await diagnostics.warn(
       code: 'DIGEST_NOT_MARKED_BY_MODEL',
-      message: '${missed.length} of ${batch.length} email(s) were read but '
+      message:
+          '${missed.length} of ${batch.length} email(s) were read but '
           'never marked digested by the model, so "$source" marked them. '
           'Without this the same messages would be re-analysed every run.',
       context: {'source': source, 'marked': missed.length},
@@ -920,14 +1022,17 @@ class JobRunner {
   /// a successful sync into a failed run.
   Future<String?> _fireTriggers(String event, {String? eventId}) async {
     try {
-      final armed =
-          BehaviorTrigger.forEvent(await behaviors.listActive(), event);
+      final armed = BehaviorTrigger.forEvent(
+        await behaviors.listActive(),
+        event,
+      );
       if (armed.isEmpty) return null;
 
       for (final trigger in armed) {
         final lastFiredRaw = await settings.getValue(trigger.lastFiredKey);
-        final lastFired =
-            lastFiredRaw == null ? null : DateTime.tryParse(lastFiredRaw);
+        final lastFired = lastFiredRaw == null
+            ? null
+            : DateTime.tryParse(lastFiredRaw);
         if (!trigger.isDue(lastFired)) continue;
 
         // Interval pacing bounds how *often* a rule fires; these bound how
@@ -968,10 +1073,10 @@ class JobRunner {
         // waits the full interval before anything happens again.
         final fired = outcome.moreWork
             ? DateTime.now().subtract(
-                Duration(minutes: trigger.continuationCreditMinutes))
+                Duration(minutes: trigger.continuationCreditMinutes),
+              )
             : DateTime.now();
-        await settings.setValue(
-            trigger.lastFiredKey, fired.toIso8601String());
+        await settings.setValue(trigger.lastFiredKey, fired.toIso8601String());
         return outcome.note;
       }
       return null;
@@ -986,7 +1091,8 @@ class JobRunner {
   }
 
   Future<({String note, bool moreWork})?> _runTriggerAction(
-      BehaviorTrigger trigger) async {
+    BehaviorTrigger trigger,
+  ) async {
     switch (trigger.action) {
       case BehaviorTrigger.actionDigest:
         // The same action means different work depending on what raised it.
@@ -1002,9 +1108,9 @@ class JobRunner {
         if (backlog == 0) return null;
         final take = backlog > trigger.maxItems ? trigger.maxItems : backlog;
         // The exact batch handed over, so the run can be held to it.
-        final batch = (await emails.undigested(limit: take))
-            .map((email) => email.id)
-            .toList();
+        final batch = (await emails.undigested(
+          limit: take,
+        )).map((email) => email.id).toList();
         final summary = await _runAgentTurn(
           'Digest my email: read up to $take undigested messages with '
           'read_email_context (undigested_only true, limit $take), pull out '
@@ -1014,13 +1120,16 @@ class JobRunner {
           'total; do NOT try to read them all at once - the rest are '
           'handled on the next run.',
           title: 'Email digest',
+          watchTask: 'Check my new email and add tasks, meetings and '
+              'deadlines for anything that needs me.',
           reasoningEffort: ModelCall.digest.effort,
           notificationId: 90004,
         );
         if (summary == null) {
           await diagnostics.warn(
             code: 'BEHAVIOR_TRIGGER_NO_TURN',
-            message: 'Rule "${trigger.behaviorTitle}" wanted to digest '
+            message:
+                'Rule "${trigger.behaviorTitle}" wanted to digest '
                 '$backlog email(s), but no agent turn could run '
                 '(no usable AI provider in the background, or the model '
                 'called no tool and the run was discarded).',
@@ -1033,7 +1142,7 @@ class JobRunner {
         return (
           note: left > 0
               ? 'Digested a batch on behalf of "${trigger.behaviorTitle}"; '
-                  '$left still waiting'
+                    '$left still waiting'
               : 'Digested email on behalf of "${trigger.behaviorTitle}"',
           moreWork: left > 0,
         );
@@ -1054,12 +1163,14 @@ class JobRunner {
   ///    no `message.send`, and the capability gate refuses outbound work to
   ///    unattended runs regardless.
   Future<({String note, bool moreWork})?> _digestMessages(
-      BehaviorTrigger trigger) async {
+    BehaviorTrigger trigger,
+  ) async {
     final waiting = await chatMessages.undigested(limit: trigger.maxItems * 4);
     final inScope = trigger.scope.isEmpty
         ? waiting
         : waiting
-            .where((m) => trigger.scope.admits(
+              .where(
+                (m) => trigger.scope.admits(
                   sender: m.sender ?? m.conversationTitle,
                   text: '${m.conversationTitle ?? ''} ${m.displayBody}',
                 ),
@@ -1091,16 +1202,19 @@ class JobRunner {
       'note has no transcript, say so - never invent what a photo showed '
       'or a voice note said.',
       title: 'Chat digest',
+      watchTask: 'Check my chats and create tasks for anything that needs '
+          'me.',
       reasoningEffort: ModelCall.digest.effort,
       notificationId: 90005,
     );
     if (summary == null) {
       await diagnostics.warn(
         code: 'BEHAVIOR_TRIGGER_NO_TURN',
-        message: 'Rule "${trigger.behaviorTitle}" wanted to digest '
+        message:
+            'Rule "${trigger.behaviorTitle}" wanted to digest '
             '${inScope.length} chat message(s), but no agent turn could run '
             '(no usable AI provider in the background, or the model '
-                'called no tool and the run was discarded).',
+            'called no tool and the run was discarded).',
         context: {'behavior_id': trigger.behaviorId},
       );
       return null;
@@ -1110,7 +1224,7 @@ class JobRunner {
     return (
       note: left > 0
           ? 'Digested chat messages on behalf of "${trigger.behaviorTitle}"; '
-              '$left still waiting'
+                '$left still waiting'
           : 'Digested chat messages on behalf of "${trigger.behaviorTitle}"',
       moreWork: left > 0,
     );
@@ -1138,14 +1252,17 @@ class JobRunner {
     if (result.servedMessageIds.isEmpty && result.servedEmailIds.isEmpty) {
       return;
     }
-    final writeFailed = result.executionRecords.any((record) =>
-        !record.isControlPlane &&
-        record.status != ToolExecutionStatus.success &&
-        _owesWork(record.toolName, record.arguments));
+    final writeFailed = result.executionRecords.any(
+      (record) =>
+          !record.isControlPlane &&
+          record.status != ToolExecutionStatus.success &&
+          _owesWork(record.toolName, record.arguments),
+    );
     if (writeFailed) {
       await diagnostics.record(
         code: 'DIGEST_CLOSE_OUT_SKIPPED',
-        message: '"$source" read new items but one of its changes did not '
+        message:
+            '"$source" read new items but one of its changes did not '
             'go through, so they were left unmarked for the next run.',
         context: {'source': source},
       );
@@ -1188,7 +1305,8 @@ class JobRunner {
     if (missed.isEmpty) return;
     await diagnostics.warn(
       code: 'DIGEST_NOT_MARKED_BY_MODEL',
-      message: '${missed.length} of ${batch.length} chat message(s) were read '
+      message:
+          '${missed.length} of ${batch.length} chat message(s) were read '
           'but never marked digested by the model, so "$source" marked them.',
       context: {'source': source, 'marked': missed.length, 'kind': 'chat'},
     );
@@ -1226,29 +1344,35 @@ class JobRunner {
   /// that added a date the summary does not contain is discarded in favour of
   /// the deterministic text.
   Future<String?> _writeJobReport(
-      ScheduledJob job, String summary, BehaviorContext rules) async {
+    ScheduledJob job,
+    String summary,
+    BehaviorContext rules,
+  ) async {
     final ai = await _selectJobAi();
     if (ai == null) return null;
     try {
       final response = await ModelCalls.run(
-          ModelCall.jobReport,
-          () => ai.client.createMessage(
-        apiKey: ai.apiKey,
-        model: ai.model,
-        system: 'You write one very short status update from a personal '
-            'assistant\'s background job, for a phone notification. Plain '
-            'text only, no markdown, under 300 characters. State only what '
-            'the job result says - never invent detail.\n\n'
-            '${rules.render()}',
-        messages: [
-          {
-            'role': 'user',
-            'content': 'Job: ${job.name} (${job.jobType})\n'
-                'Result: $summary\n\nWrite the update.',
-          },
-        ],
-        maxTokens: 512 + OpenAiCompatibleClient.headroomOf(ai.client),
-      ));
+        ModelCall.jobReport,
+        () => ai.client.createMessage(
+          apiKey: ai.apiKey,
+          model: ai.model,
+          system:
+              'You write one very short status update from a personal '
+              'assistant\'s background job, for a phone notification. Plain '
+              'text only, no markdown, under 300 characters. State only what '
+              'the job result says - never invent detail.\n\n'
+              '${rules.render()}',
+          messages: [
+            {
+              'role': 'user',
+              'content':
+                  'Job: ${job.name} (${job.jobType})\n'
+                  'Result: $summary\n\nWrite the update.',
+            },
+          ],
+          maxTokens: 512 + OpenAiCompatibleClient.headroomOf(ai.client),
+        ),
+      );
       final text = response.text.trim();
       if (text.isEmpty) return null;
 
@@ -1264,13 +1388,11 @@ class JobRunner {
       if (outcome.unsupportedDates.isNotEmpty) {
         await diagnostics.warn(
           code: 'JOB_REPORT_DATE_FABRICATED',
-          message: 'The rewritten report for "${job.name}" stated '
+          message:
+              'The rewritten report for "${job.name}" stated '
               '${outcome.unsupportedDates.join(', ')}, which its own result '
               'does not contain. The deterministic result was sent instead.',
-          context: {
-            'job_id': job.id,
-            'dates': outcome.unsupportedDates,
-          },
+          context: {'job_id': job.id, 'dates': outcome.unsupportedDates},
         );
         return null;
       }
@@ -1288,7 +1410,7 @@ class JobRunner {
   /// reading settings can itself fail in a bare isolate - these calls are
   /// all best-effort, so a lookup failure must read as "no provider" rather
   /// than failing the job. The caller must dispose [_JobAi.disposable].
-  Future<_JobAi?> _selectJobAi() async {
+  Future<_JobAi?> _selectJobAi({bool quiet = false}) async {
     try {
       final provider = await settings.getAiProvider();
       if (provider == SettingsRepository.providerLocal) {
@@ -1305,18 +1427,23 @@ class JobRunner {
       if (SettingsRepository.isHostedProvider(provider)) {
         final apiKey = await settings.getApiKeyForProvider(provider);
         if (apiKey == null || apiKey.isEmpty) {
-          await diagnostics.warn(
-            code: 'JOB_MISSING_CREDENTIALS',
-            message: 'Background work needs an API key, but none is stored. '
-                'Add one in Settings > AI provider.',
-          );
+          if (!quiet) {
+            await diagnostics.warn(
+              code: 'JOB_MISSING_CREDENTIALS',
+              message:
+                  'Background work needs an API key, but none is stored. '
+                  'Add one in Settings > AI provider.',
+            );
+          }
           return null;
         }
         if (provider == SettingsRepository.providerDeepSeek) {
           // Built per job rather than shared: this can run in the WorkManager
           // isolate, which has no Riverpod container to hold one.
           final deepSeek = DeepSeekClient(
-              baseUrl: await settings.getDeepSeekBaseUrl(), apiKey: apiKey);
+            baseUrl: await settings.getDeepSeekBaseUrl(),
+            apiKey: apiKey,
+          );
           return _JobAi(
             client: deepSeek,
             model: await settings.getDeepSeekModel(),
@@ -1325,27 +1452,59 @@ class JobRunner {
           );
         }
         return _JobAi(
-            client: claude, model: await settings.getModel(), apiKey: apiKey);
+          client: claude,
+          model: await settings.getModel(),
+          apiKey: apiKey,
+        );
       }
       // On-device: expected in a background isolate, not a fault.
-      await diagnostics.record(
-        code: 'JOB_PROVIDER_UNAVAILABLE',
-        message: 'The on-device provider cannot run in a background '
-            'isolate; using the deterministic path instead.',
-        context: {'provider': provider},
-      );
+      if (!quiet) {
+        await diagnostics.record(
+          code: 'JOB_PROVIDER_UNAVAILABLE',
+          message:
+              'The on-device provider cannot run in a background '
+              'isolate; using the deterministic path instead.',
+          context: {'provider': provider},
+        );
+      }
       return null;
     } catch (e) {
       // Distinguished from "no provider configured": this is a lookup that
       // broke (secure storage unavailable, database closed), which the user
       // can act on - so it is recorded rather than silently swallowed.
-      await diagnostics.warn(
-        code: 'JOB_MODEL_SELECTION_FAILED',
-        message: 'Could not work out which AI provider to use for '
-            'background work: $e',
-        error: e,
-      );
+      if (!quiet) {
+        await diagnostics.warn(
+          code: 'JOB_MODEL_SELECTION_FAILED',
+          message:
+              'Could not work out which AI provider to use for '
+              'background work: $e',
+          error: e,
+        );
+      }
       return null;
+    }
+  }
+
+  /// Background task extraction for automatically transcribed recordings.
+  /// No backend configured (or on-device selected, which cannot run in the
+  /// WorkManager isolate) leaves the recording queued without diagnostic spam;
+  /// the foreground pass or a later setting change retries it.
+  Future<List<ExtractedTask>?> _extractRecordingTasks(
+    Recording recording,
+  ) async {
+    final ai = await _selectJobAi(quiet: true);
+    if (ai == null) throw const RecordingTaskExtractionUnavailable();
+    try {
+      return await extractTasksFromTranscript(
+        client: ai.client,
+        model: ai.model,
+        apiKey: ai.apiKey,
+        transcript: recording.transcriptText ?? '',
+      );
+    } on AiException {
+      throw const RecordingTaskExtractionUnavailable();
+    } finally {
+      ai.disposable?.dispose();
     }
   }
 
@@ -1367,53 +1526,61 @@ class JobRunner {
     final now = DateTime.now();
     final overdue = await tasks.listOverdue();
     final dueToday = (await tasks.list(
-            openOnly: true,
-            dueBefore: DateTime(now.year, now.month, now.day + 1)))
-        .where((t) => !overdue.any((o) => o.id == t.id))
-        .toList();
+      openOnly: true,
+      dueBefore: DateTime(now.year, now.month, now.day + 1),
+    )).where((t) => !overdue.any((o) => o.id == t.id)).toList();
     final events = await schedule.listForDay(now);
     final upcomingReminders = (await reminders.listByStatus('Active'))
-        .where((r) =>
-            r.remindAt.isAfter(now) &&
-            r.remindAt.isBefore(now.add(const Duration(hours: 24))))
+        .where(
+          (r) =>
+              r.remindAt.isAfter(now) &&
+              r.remindAt.isBefore(now.add(const Duration(hours: 24))),
+        )
         .toList();
     final sharedPages = useAi
-        ? await browserContext
-            .sharedSince(now.subtract(const Duration(hours: 24)))
+        ? await browserContext.sharedSince(
+            now.subtract(const Duration(hours: 24)),
+          )
         : const <BrowserContextItem>[];
     final newEmails = await emails.undigested();
 
     final lines = <String>[];
     if (events.isNotEmpty) {
-      lines.add('Today: ${events.map((e) => '${DateFormat('HH:mm').format(
-            e.startAt,
-          )} ${e.title}').join(', ')}');
+      lines.add(
+        'Today: ${events.map((e) => '${DateFormat('HH:mm').format(e.startAt)} ${e.title}').join(', ')}',
+      );
     }
     if (overdue.isNotEmpty) {
       lines.add(
-          'Overdue: ${overdue.take(5).map((t) => t.title).join(', ')}'
-          '${overdue.length > 5 ? ' (+${overdue.length - 5} more)' : ''}');
+        'Overdue: ${overdue.take(5).map((t) => t.title).join(', ')}'
+        '${overdue.length > 5 ? ' (+${overdue.length - 5} more)' : ''}',
+      );
     }
     if (dueToday.isNotEmpty) {
-      lines.add('Due today: '
-          '${dueToday.take(5).map((t) => t.title).join(', ')}');
+      lines.add(
+        'Due today: '
+        '${dueToday.take(5).map((t) => t.title).join(', ')}',
+      );
     }
     if (upcomingReminders.isNotEmpty) {
-      lines.add('Reminders in the next 24h: '
-          '${upcomingReminders.map((r) => r.title).join(', ')}');
+      lines.add(
+        'Reminders in the next 24h: '
+        '${upcomingReminders.map((r) => r.title).join(', ')}',
+      );
     }
     if (newEmails.isNotEmpty) {
-      lines.add('Undigested emails: '
-          '${newEmails.take(5).map((e) => e.subject).join(', ')}'
-          '${newEmails.length > 5 ? ' (+${newEmails.length - 5} more)' : ''}');
+      lines.add(
+        'Undigested emails: '
+        '${newEmails.take(5).map((e) => e.subject).join(', ')}'
+        '${newEmails.length > 5 ? ' (+${newEmails.length - 5} more)' : ''}',
+      );
     }
     var summary = lines.isEmpty
         ? 'Nothing scheduled, nothing overdue. Clear day.'
         : lines.join('\n');
 
     if (useAi) {
-      final aiSummary =
-          await _tryAiSummary(summary, sharedPages, newEmails);
+      final aiSummary = await _tryAiSummary(summary, sharedPages, newEmails);
       if (aiSummary != null) summary = aiSummary;
     }
 
@@ -1428,10 +1595,11 @@ class JobRunner {
     );
     // Also drop it into the chat so the user can read and act on it there
     // ("snooze the first one", "mark these done").
-    await chat.append('assistant', summary, meta: {
-      'source': 'scheduled_job',
-      'job_title': title,
-    });
+    await chat.append(
+      'assistant',
+      summary,
+      meta: {'source': 'scheduled_job', 'job_title': title},
+    );
     // The AI review reads each new email into the briefing - that's the app
     // processing them, so mark them digested and don't re-surface them in the
     // next review. (The plain summary only lists subjects, so it leaves them.)
@@ -1469,42 +1637,51 @@ class JobRunner {
       final pagesBlock = sharedPages.isEmpty
           ? 'None.'
           : sharedPages
-              .map((p) => '- ${p.pageTitle ?? p.pageUrl}: '
-                  '${p.contentSummary ?? ''}')
-              .join('\n');
+                .map(
+                  (p) =>
+                      '- ${p.pageTitle ?? p.pageUrl}: '
+                      '${p.contentSummary ?? ''}',
+                )
+                .join('\n');
       final emailsBlock = newEmails.isEmpty
           ? 'None.'
           : newEmails
-              .take(8)
-              .map((e) => '- ${e.subject}'
-                  '${e.sender != null ? ' (from ${e.sender})' : ''}: '
-                  '${e.summary ?? ''}')
-              .join('\n');
+                .take(8)
+                .map(
+                  (e) =>
+                      '- ${e.subject}'
+                      '${e.sender != null ? ' (from ${e.sender})' : ''}: '
+                      '${e.summary ?? ''}',
+                )
+                .join('\n');
 
       final behaviorBlock = rules.render();
       final response = await ModelCalls.run(
-          ModelCall.briefing,
-          () => ai.client.createMessage(
-        apiKey: ai.apiKey,
-        model: ai.model,
-        system: 'You write very short morning briefings for a personal '
-            'assistant notification. Plain text only, no markdown, under '
-            '500 characters. Lead with what matters most. Mention '
-            'meetings before tasks unless something is urgent. Call out '
-            'any email that clearly needs a reply or contains a deadline.'
-            '${behaviorBlock.isEmpty ? '' : '\n\n$behaviorBlock'}',
-        messages: [
-          {
-            'role': 'user',
-            'content': 'Today\'s facts:\n$factsSummary\n\n'
-                'New emails the user added for me to digest:\n'
-                '$emailsBlock\n\n'
-                'Pages the user shared with me in the last 24h:\n'
-                '$pagesBlock\n\nWrite the briefing.',
-          },
-        ],
-        maxTokens: 1024 + OpenAiCompatibleClient.headroomOf(ai.client),
-      ));
+        ModelCall.briefing,
+        () => ai.client.createMessage(
+          apiKey: ai.apiKey,
+          model: ai.model,
+          system:
+              'You write very short morning briefings for a personal '
+              'assistant notification. Plain text only, no markdown, under '
+              '500 characters. Lead with what matters most. Mention '
+              'meetings before tasks unless something is urgent. Call out '
+              'any email that clearly needs a reply or contains a deadline.'
+              '${behaviorBlock.isEmpty ? '' : '\n\n$behaviorBlock'}',
+          messages: [
+            {
+              'role': 'user',
+              'content':
+                  'Today\'s facts:\n$factsSummary\n\n'
+                  'New emails the user added for me to digest:\n'
+                  '$emailsBlock\n\n'
+                  'Pages the user shared with me in the last 24h:\n'
+                  '$pagesBlock\n\nWrite the briefing.',
+            },
+          ],
+          maxTokens: 1024 + OpenAiCompatibleClient.headroomOf(ai.client),
+        ),
+      );
       final text = response.text.trim();
       if (text.isEmpty) return null;
 
@@ -1525,7 +1702,8 @@ class JobRunner {
       if (outcome.unsupportedDates.isNotEmpty) {
         await diagnostics.warn(
           code: 'BRIEFING_DATE_FABRICATED',
-          message: 'The daily briefing stated '
+          message:
+              'The daily briefing stated '
               '${outcome.unsupportedDates.join(', ')}, which none of its own '
               'inputs contain. The deterministic summary was sent instead.',
           context: {'dates': outcome.unsupportedDates},
@@ -1589,7 +1767,8 @@ class JobRunner {
         await _notify(
           id: 90010,
           title: 'Mail sync has stopped',
-          body: 'Your mail account failed '
+          body:
+              'Your mail account failed '
               '${status.consecutiveFailures} times in a row. Open '
               'Settings > Mail accounts to fix it.',
           route: '/settings/mail-accounts',
@@ -1611,6 +1790,24 @@ class JobRunner {
     return triggered == null ? result.summary : '${result.summary}. $triggered';
   }
 
+  /// Moves saved conversations, calls and voice notes into the library, then
+  /// transcribes them and proposes tasks, until nothing new turns up or
+  /// [budget] is spent. Part of every background pass rather than of a job:
+  /// the recorder starts a pass when it saves something, and the user may
+  /// have no chat-sync job at all. Never throws.
+  Future<void> processRecordings({required Duration budget}) async {
+    final watch = Stopwatch()..start();
+    try {
+      while (watch.elapsed < budget) {
+        final saved = await recordingIngest.sync();
+        final done = await recordingFollowup.sync();
+        if (!saved.hasChanges && !done.hasChanges) break;
+      }
+    } catch (_) {
+      // Whatever is left waits in the library for the next pass.
+    }
+  }
+
   /// Drains captured chat messages, transcribes the voice notes that drain
   /// stored, then hands over to any behavior armed for new messages.
   ///
@@ -1627,15 +1824,21 @@ class JobRunner {
   /// time, never the whole of it.
   Future<String> _runMessageSync(ScheduledJob job) async {
     final result = await messageIngest.syncAllDetailed();
-    final transcription =
-        await _transcribeVoiceNotes(job, mediaStored: result.mediaStored);
-    final summary = transcription.line == null
-        ? result.summary
-        : '${result.summary} ${transcription.line}';
+    final transcription = await _transcribeVoiceNotes(
+      job,
+      mediaStored: result.mediaStored,
+    );
+    final lines = <String>[
+      result.summary,
+      if (transcription.line != null) transcription.line!,
+    ];
+    final summary = lines.join(' ');
     await _reportDeterministic(
       job,
       summary,
-      changed: result.hasChanges || transcription.transcribed > 0,
+      changed:
+          result.hasChanges ||
+          transcription.transcribed > 0,
       failed: result.hasErrors || transcription.failed,
     );
     final triggered = await _fireTriggers(BehaviorTrigger.eventNewMessage);
@@ -1666,7 +1869,8 @@ class JobRunner {
     if (!await breaker.allows(ServiceNames.transcription)) {
       final status = await breaker.statusOf(ServiceNames.transcription);
       return (
-        line: 'Voice-note transcription is paused until '
+        line:
+            'Voice-note transcription is paused until '
             '${status.retryAfter} after ${status.consecutiveFailures} '
             'failures (${status.failureKind ?? 'unreachable'}). It probes the '
             'local AI server on its own and resumes once that answers.',
@@ -1689,7 +1893,8 @@ class JobRunner {
       }
       await diagnostics.record(
         code: 'TRANSCRIPTION_UNAVAILABLE',
-        message: "'${job.name}' stored voice notes, but voice-note "
+        message:
+            "'${job.name}' stored voice notes, but voice-note "
             'transcription is unavailable, so no audio was turned into text.',
         context: {
           'job_id': job.id,
@@ -1708,7 +1913,8 @@ class JobRunner {
         // log must not carry into a report the model reads.
         await diagnostics.warn(
           code: 'TRANSCRIPTION_FAILED',
-          message: "Voice-note transcription in '${job.name}' failed on "
+          message:
+              "Voice-note transcription in '${job.name}' failed on "
               '${pass.failed} of ${pass.attempted} attempt(s): the local AI '
               'server did not answer. Those voice notes stay undigested with '
               'their size-and-format note and are tried again, up to three '

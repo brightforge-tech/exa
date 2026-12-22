@@ -120,6 +120,9 @@ AgentOrchestrator buildOverlayOrchestrator({
     pendingCalendar: PendingCalendarRepository(database),
     attachments: AttachmentRepository(database),
     idempotency: IdempotencyRepository(database),
+    // The runner's own, which can turn voice notes into text.
+    chatMessages: runner.chatMessages,
+    messageIngest: runner.messageIngest,
     isPermissionEnabled: settings.isPermissionEnabled,
   );
   final orchestrator = AgentOrchestrator(

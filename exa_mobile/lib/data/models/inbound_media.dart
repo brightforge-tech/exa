@@ -117,6 +117,9 @@ class InboundMedia {
   /// The one sentence that both users and models read when media was
   /// advertised but Exa could not open it. Kept here so the wording cannot
   /// drift between the spool reader, the tools and the digest.
+  static const unheardVoiceNote =
+      'Exa could not read a voice note from this message.';
+
   static String couldNotReadNote(int count) {
     final what = count == 1
         ? 'a photo or voice note'

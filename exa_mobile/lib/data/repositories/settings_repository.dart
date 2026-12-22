@@ -9,7 +9,7 @@ import '../secure_storage.dart';
 /// (the AI API key) live in platform secure storage and never touch the DB.
 class SettingsRepository {
   SettingsRepository(this._database, {FlutterSecureStorage? secureStorage})
-      : _secureStorage = secureStorage ?? appSecureStorage;
+    : _secureStorage = secureStorage ?? appSecureStorage;
 
   final AppDatabase _database;
   final FlutterSecureStorage _secureStorage;
@@ -86,14 +86,12 @@ class SettingsRepository {
   Future<String> getLocalBaseUrl() async =>
       await getValue(aiLocalBaseUrlKey) ?? defaultLocalBaseUrl;
 
-  Future<void> setLocalBaseUrl(String url) =>
-      setValue(aiLocalBaseUrlKey, url);
+  Future<void> setLocalBaseUrl(String url) => setValue(aiLocalBaseUrlKey, url);
 
   Future<String> getLocalModel() async =>
       await getValue(aiLocalModelKey) ?? defaultLocalModel;
 
-  Future<void> setLocalModel(String model) =>
-      setValue(aiLocalModelKey, model);
+  Future<void> setLocalModel(String model) => setValue(aiLocalModelKey, model);
 
   /// Whether the model loaded on the local server can read images.
   ///
@@ -200,7 +198,9 @@ class SettingsRepository {
       await _secureStorage.delete(key: _systemOneApiKeyStorageKey);
     } else {
       await _secureStorage.write(
-          key: _systemOneApiKeyStorageKey, value: key.trim());
+        key: _systemOneApiKeyStorageKey,
+        value: key.trim(),
+      );
     }
   }
 
@@ -214,10 +214,7 @@ class SettingsRepository {
   /// output). The list is a convenience for the picker, not a restriction -
   /// [setDeepSeekModel] takes any id, so a model released after this build
   /// can still be typed in.
-  static const deepSeekModels = [
-    'deepseek-chat',
-    'deepseek-reasoner',
-  ];
+  static const deepSeekModels = ['deepseek-chat', 'deepseek-reasoner'];
   static const defaultDeepSeekModel = 'deepseek-chat';
   static const defaultDeepSeekBaseUrl = 'https://api.deepseek.com';
 
@@ -292,17 +289,20 @@ class SettingsRepository {
   }
 
   Future<String?> getValue(String key) async {
-    final rows = await _database.db
-        .query('settings', where: 'key = ?', whereArgs: [key], limit: 1);
+    final rows = await _database.db.query(
+      'settings',
+      where: 'key = ?',
+      whereArgs: [key],
+      limit: 1,
+    );
     return rows.isEmpty ? null : rows.first['value'] as String?;
   }
 
   Future<void> setValue(String key, String? value) async {
-    await _database.db.insert(
-      'settings',
-      {'key': key, 'value': value},
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _database.db.insert('settings', {
+      'key': key,
+      'value': value,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   Future<void> removeValue(String key) async {
@@ -417,4 +417,26 @@ class SettingsRepository {
 
   Future<void> setFullReplayTracesEnabled(bool enabled) =>
       setValue(fullReplayTracesKey, enabled ? 'true' : 'false');
+
+  // -------------------------------------------------------------- recordings --
+
+  static const recordingsEnabledKey = 'recordings.enabled';
+  static const recordingsVoiceNoteCursorKey = 'recordings.voice_note_cursor';
+
+  /// Opt-in local recording of conversations/calls and captured chat voice
+  /// notes. Off by default: the microphone foreground service only runs when
+  /// the user turns this on in Settings > Voice & assistant.
+  Future<bool> recordingsEnabled() async =>
+      await getValue(recordingsEnabledKey) == 'true';
+
+  Future<void> setRecordingsEnabled(bool enabled) =>
+      setValue(recordingsEnabledKey, enabled ? 'true' : 'false');
+
+  /// Keyset cursor for the voice-note import pass, encoded as
+  /// `<created_at>|<id>` of the last handled `inbound_media` row.
+  Future<String?> recordingsVoiceNoteCursor() =>
+      getValue(recordingsVoiceNoteCursorKey);
+
+  Future<void> setRecordingsVoiceNoteCursor(String cursor) =>
+      setValue(recordingsVoiceNoteCursorKey, cursor);
 }

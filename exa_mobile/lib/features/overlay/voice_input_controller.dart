@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:exa_voice/exa_voice.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
@@ -34,13 +37,12 @@ class VoiceInputState {
     String? error,
     bool? finalized,
     bool clearError = false,
-  }) =>
-      VoiceInputState(
-        listening: listening ?? this.listening,
-        text: text ?? this.text,
-        error: clearError ? null : (error ?? this.error),
-        finalized: finalized ?? this.finalized,
-      );
+  }) => VoiceInputState(
+    listening: listening ?? this.listening,
+    text: text ?? this.text,
+    error: clearError ? null : (error ?? this.error),
+    finalized: finalized ?? this.finalized,
+  );
 }
 
 /// The rule behind the bubble's Voice action: a message that was *opened by
@@ -99,6 +101,19 @@ class VoiceInputController extends StateNotifier<VoiceInputState> {
 
   final SpeechToText _speech = SpeechToText();
   bool _initialized = false;
+  bool _speakerRoute = false;
+
+  Future<void> _beginSpeakerRoute() async {
+    if (_speakerRoute) return;
+    _speakerRoute = true;
+    await const ExaVoice().beginSpeakerAudio();
+  }
+
+  Future<void> _endSpeakerRoute() async {
+    if (!_speakerRoute) return;
+    _speakerRoute = false;
+    await const ExaVoice().endSpeakerAudio();
+  }
 
   /// Text already in the field when the mic was tapped; new words append to
   /// it rather than wiping what was typed.
@@ -116,6 +131,7 @@ class VoiceInputController extends StateNotifier<VoiceInputState> {
           // Neither is worth a message: the words heard so far are already in
           // the composer, so just go quiet.
           if (mounted) state = state.copyWith(listening: false);
+          unawaited(_endSpeakerRoute());
         },
       );
       if (!_initialized) {
@@ -125,30 +141,42 @@ class VoiceInputController extends StateNotifier<VoiceInputState> {
     }
     _seed = seed.trim();
     state = VoiceInputState(listening: true, text: _seed);
-    await _speech.listen(
-      onResult: (result) {
-        if (!mounted) return;
-        final heard = result.recognizedWords.trim();
-        state = state.copyWith(
-          text: _seed.isEmpty ? heard : (heard.isEmpty ? _seed : '$_seed $heard'),
-          finalized: result.finalResult,
-        );
-      },
-      listenOptions: SpeechListenOptions(
-        partialResults: true,
-        // A question, not a monologue: end the session shortly after they
-        // stop talking so the send button is the next thing they touch.
-        listenMode: ListenMode.dictation,
-        pauseFor: const Duration(seconds: 3),
-        listenFor: const Duration(seconds: 60),
-      ),
-    );
+    await _beginSpeakerRoute();
+    try {
+      await _speech.listen(
+        onResult: (result) {
+          if (!mounted) return;
+          final heard = result.recognizedWords.trim();
+          state = state.copyWith(
+            text: _seed.isEmpty
+                ? heard
+                : (heard.isEmpty ? _seed : '$_seed $heard'),
+            finalized: result.finalResult,
+          );
+        },
+        listenOptions: SpeechListenOptions(
+          partialResults: true,
+          // A question, not a monologue: end the session shortly after they
+          // stop talking so the send button is the next thing they touch.
+          listenMode: ListenMode.dictation,
+          pauseFor: const Duration(seconds: 3),
+          listenFor: const Duration(seconds: 60),
+        ),
+      );
+    } catch (_) {
+      await _endSpeakerRoute();
+      rethrow;
+    }
   }
 
   Future<void> stop() async {
     if (!state.listening) return;
-    await _speech.stop();
-    if (mounted) state = state.copyWith(listening: false);
+    try {
+      await _speech.stop();
+    } finally {
+      await _endSpeakerRoute();
+      if (mounted) state = state.copyWith(listening: false);
+    }
   }
 
   Future<void> toggle({String seed = ''}) =>
@@ -165,11 +193,13 @@ class VoiceInputController extends StateNotifier<VoiceInputState> {
     if (!mounted) return;
     if (status == 'done' || status == 'notListening') {
       state = state.copyWith(listening: false);
+      unawaited(_endSpeakerRoute());
     }
   }
 
   @override
   void dispose() {
+    unawaited(_endSpeakerRoute());
     _speech.stop();
     _speech.cancel();
     super.dispose();
@@ -178,4 +208,5 @@ class VoiceInputController extends StateNotifier<VoiceInputState> {
 
 final voiceInputControllerProvider =
     StateNotifierProvider<VoiceInputController, VoiceInputState>(
-        (ref) => VoiceInputController());
+      (ref) => VoiceInputController(),
+    );

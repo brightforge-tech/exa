@@ -121,7 +121,7 @@ void main() {
     expect(profile.interpret(result!), 'Remind me to call Jo tomorrow');
   });
 
-  test('place list stays compatible with the bundled Kroko tokens', () {
+  test('place list stays compatible with the bundled speech model tokens', () {
     final list = File(
       'packages/exa_voice/android/src/main/assets/trinidad-tobago.txt',
     ).readAsLinesSync();

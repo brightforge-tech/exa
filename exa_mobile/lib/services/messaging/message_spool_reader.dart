@@ -424,7 +424,9 @@ class MessageSpoolReader {
 
     final note = media.isEmpty && unreadable == 0
         ? null
-        : buildNote(media, unreadable);
+        : media.isEmpty && unreadable == 1 && entry['media_kind'] == 'audio'
+            ? InboundMedia.unheardVoiceNote
+            : buildNote(media, unreadable);
 
     return InboundMessage(
       id: _uuid.v4(),

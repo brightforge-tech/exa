@@ -9,13 +9,21 @@ void main() {
   late NativeListening port;
   late List<int> released;
 
-  AsrEvent word(String text, {int segment = 0, bool end = false, int session = 7}) =>
-      AsrEvent(session: session, segment: segment, text: text, isFinal: end);
+  AsrEvent word(
+    String text, {
+    int segment = 0,
+    bool end = false,
+    int session = 7,
+  }) => AsrEvent(session: session, segment: segment, text: text, isFinal: end);
 
   setUp(() {
     events = StreamController<AsrEvent>(sync: true);
     released = [];
-    port = NativeListening(7, events.stream, release: (s) async => released.add(s));
+    port = NativeListening(
+      7,
+      events.stream,
+      release: (s) async => released.add(s),
+    );
   });
 
   tearDown(() => port.close());
@@ -70,6 +78,24 @@ void main() {
     expect(heard, ['held for later']);
   });
 
+  test('literal dictation can keep a leading wake-like phrase', () async {
+    final literalEvents = StreamController<AsrEvent>(sync: true);
+    addTearDown(literalEvents.close);
+    final literal = NativeListening(9, literalEvents.stream, removeWake: false);
+    addTearDown(literal.close);
+    final heard = <String>[];
+    await literal.start((w, _) => heard.add(w));
+    literalEvents.add(
+      AsrEvent(
+        session: 9,
+        segment: 0,
+        text: 'Hey Exa, keep these words',
+        isFinal: true,
+      ),
+    );
+    expect(heard, ['Hey Exa, keep these words']);
+  });
+
   test('a recogniser that cannot start is reported', () async {
     var failed = false;
     unawaited(port.failed.then((_) => failed = true));
@@ -89,15 +115,25 @@ void main() {
     expect(NativeListening.stripWake("Hey Exa, what's next?"), "What's next?");
     expect(NativeListening.stripWake('Hi Exa add a task'), 'Add a task');
     expect(NativeListening.stripWake('Exa. Stop'), 'Stop');
+    // Nemotron runs the two words together when it starts mid-phrase.
+    expect(NativeListening.stripWake('Axa remind me to call'), 'Remind me to call');
     expect(NativeListening.stripWake('Hey Exa.'), 'Hey Exa.');
     expect(NativeListening.stripWake('Tell Exa thanks'), 'Tell Exa thanks');
     expect(NativeListening.stripWake('Example task'), 'Example task');
-    expect(NativeListening.stripWake('hey, what time is it'),
-        'hey, what time is it');
+    expect(
+      NativeListening.stripWake('hey, what time is it'),
+      'hey, what time is it',
+    );
   });
 
   test('a bare wake phrase is a call for attention, not a request', () {
-    for (final call in ['Hey, Exa', 'Hey Exa.', 'hey exa', 'Okay Exa!', 'Exa']) {
+    for (final call in [
+      'Hey, Exa',
+      'Hey Exa.',
+      'hey exa',
+      'Okay Exa!',
+      'Exa',
+    ]) {
       expect(NativeListening.isWakeOnly(call), isTrue, reason: call);
     }
     for (final turn in [

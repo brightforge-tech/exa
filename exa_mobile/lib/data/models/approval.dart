@@ -14,16 +14,16 @@ class ProposedAction {
   final String? label;
 
   Map<String, Object?> toJson() => {
-        'tool': tool,
-        'input': input,
-        if (label != null) 'label': label,
-      };
+    'tool': tool,
+    'input': input,
+    if (label != null) 'label': label,
+  };
 
   factory ProposedAction.fromJson(Map<String, Object?> json) => ProposedAction(
-        tool: json['tool'] as String,
-        input: (json['input'] as Map? ?? const {}).cast<String, Object?>(),
-        label: json['label'] as String?,
-      );
+    tool: json['tool'] as String,
+    input: (json['input'] as Map? ?? const {}).cast<String, Object?>(),
+    label: json['label'] as String?,
+  );
 }
 
 /// Something Exa wants to do and will not do until the user says yes.
@@ -47,6 +47,10 @@ class Approval {
   static const sourceBrain = 'brain';
   static const sourcePlanner = 'planner';
   static const sourceWatchSetup = 'watch_setup';
+  static const sourceRecording = 'recording';
+
+  /// Signal kind used for task candidates proposed from saved recordings.
+  static const recordingTaskKind = 'recording_tasks';
 
   const Approval({
     required this.id,
@@ -101,30 +105,29 @@ class Approval {
   bool get isPending => status == statusPending || status == statusStale;
   bool get isPlan => planDate != null;
 
-  bool isExpired(DateTime now) =>
-      expiresAt != null && !expiresAt!.isAfter(now);
+  bool isExpired(DateTime now) => expiresAt != null && !expiresAt!.isAfter(now);
 
   Map<String, Object?> toRow() => {
-        'id': id,
-        'title': title,
-        'reason': reason,
-        'source': source,
-        'signal_kind': signalKind,
-        'actions_json': jsonEncode([for (final a in actions) a.toJson()]),
-        'signal_keys_json': jsonEncode(signalKeys),
-        'refs_json': jsonEncode(refs),
-        'plan_date': planDate,
-        'external_content': externalContent ? 1 : 0,
-        'status': status,
-        'result_json': result == null ? null : jsonEncode(result),
-        'error_message': errorMessage,
-        'dismiss_reason': dismissReason,
-        'dedupe_key': dedupeKey,
-        'notified_at': notifiedAt?.toIso8601String(),
-        'created_at': createdAt.toIso8601String(),
-        'decided_at': decidedAt?.toIso8601String(),
-        'expires_at': expiresAt?.toIso8601String(),
-      };
+    'id': id,
+    'title': title,
+    'reason': reason,
+    'source': source,
+    'signal_kind': signalKind,
+    'actions_json': jsonEncode([for (final a in actions) a.toJson()]),
+    'signal_keys_json': jsonEncode(signalKeys),
+    'refs_json': jsonEncode(refs),
+    'plan_date': planDate,
+    'external_content': externalContent ? 1 : 0,
+    'status': status,
+    'result_json': result == null ? null : jsonEncode(result),
+    'error_message': errorMessage,
+    'dismiss_reason': dismissReason,
+    'dedupe_key': dedupeKey,
+    'notified_at': notifiedAt?.toIso8601String(),
+    'created_at': createdAt.toIso8601String(),
+    'decided_at': decidedAt?.toIso8601String(),
+    'expires_at': expiresAt?.toIso8601String(),
+  };
 
   factory Approval.fromRow(Map<String, Object?> row) {
     List<ProposedAction> actions;
@@ -149,16 +152,15 @@ class Approval {
     List<String> keys;
     try {
       keys = [
-        for (final k in jsonDecode(row['signal_keys_json'] as String? ?? '[]')
-            as List)
+        for (final k
+            in jsonDecode(row['signal_keys_json'] as String? ?? '[]') as List)
           '$k',
       ];
     } catch (_) {
       keys = const [];
     }
-    DateTime? date(String column) => row[column] == null
-        ? null
-        : DateTime.tryParse(row[column] as String);
+    DateTime? date(String column) =>
+        row[column] == null ? null : DateTime.tryParse(row[column] as String);
     return Approval(
       id: row['id'] as String,
       title: row['title'] as String,

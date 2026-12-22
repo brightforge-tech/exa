@@ -239,6 +239,8 @@ class _FastDecisionsSection extends ConsumerWidget {
     FastDecisions.purposeAttention: 'task facts checked for urgency',
     FastDecisions.purposeDuplicate: 'new tasks checked for duplicates',
     FastDecisions.purposeQuestion: 'answers guessed (never used)',
+    FastDecisions.purposeTaskKind: 'scheduled tasks sorted by when to tell you',
+    FastDecisions.purposeTaskResult: 'scheduled results checked for news',
   };
 
   @override

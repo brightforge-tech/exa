@@ -95,6 +95,12 @@ class FastDecisions {
   /// the rewrite).
   static const purposeDraftComplete = 'draft_complete';
 
+  /// Whether a scheduled task reports every time or only on a find.
+  static const purposeTaskKind = 'task_report_mode';
+
+  /// Whether a scheduled run that changed nothing is still worth a card.
+  static const purposeTaskResult = 'task_worth_telling';
+
   /// What the user meant by speaking while Exa was working.
   static const purposeSpeechWhileThinking = 'speech_while_thinking';
 

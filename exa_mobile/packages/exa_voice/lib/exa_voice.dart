@@ -75,6 +75,9 @@ class VoiceStatus {
 
   bool _flag(String key) => _raw[key] == true;
 
+  /// False for [unavailable] (off Android or a failed platform call).
+  bool get isAvailable => _raw.isNotEmpty;
+
   bool get isAssistant => _flag('is_assistant');
   bool get wakeEnabled => _flag('wake_enabled');
   bool get wakeConfigured => _flag('wake_configured');
@@ -101,6 +104,16 @@ class VoiceStatus {
   double get wakeThreshold =>
       (_raw['wake_threshold'] as num?)?.toDouble() ?? 0.15;
 
+  /// Whether opt-in local conversation/call recording is enabled.
+  bool get recordingEnabled => _flag('recording_enabled');
+
+  /// Whether the microphone capture loop currently holds an active recorder.
+  bool get recordingActive => _flag('recording_active');
+
+  /// Whether the user has ever configured recording natively (used to tell
+  /// an intentional native "Stop recording" from a fresh install).
+  bool get recordingSet => _flag('recording_set');
+
   static const unavailable = VoiceStatus({});
 }
 
@@ -115,6 +128,9 @@ class ExaVoice {
 
   static final _launches = StreamController<VoiceLaunch>.broadcast();
   static bool _listening = false;
+
+  /// System-recogniser features sharing one native speakerphone route.
+  static int _speakerRoutes = 0;
 
   /// Launches that arrive while a session is already on screen.
   Stream<VoiceLaunch> get launches {
@@ -151,12 +167,36 @@ class ExaVoice {
 
   Future<bool> isLocked() async => await _call<bool>('isLocked') ?? false;
 
+  /// Keeps the phone on the speakerphone audio route while an app
+  /// speech-recognition feature (speech_to_text) is listening. Balanced
+  /// calls share one native route request; off Android this is a no-op.
+  Future<void> beginSpeakerAudio() async {
+    final first = _speakerRoutes == 0;
+    _speakerRoutes++;
+    if (first) await _call<bool>('beginSpeakerAudio');
+  }
+
+  Future<void> endSpeakerAudio() async {
+    if (_speakerRoutes <= 0) return;
+    _speakerRoutes--;
+    if (_speakerRoutes == 0) await _call<void>('endSpeakerAudio');
+  }
+
   Future<bool> hasLocalRecognizer() async =>
       await _call<bool>('hasLocalRecognizer') ?? false;
 
   /// Whether the bundled streaming recogniser can take the microphone.
   Future<bool> hasNativeAsr() async =>
       await _call<bool>('hasNativeAsr') ?? false;
+
+  /// Whether the bundled speech model can transcribe saved recordings
+  /// on this phone.
+  Future<bool> hasParakeet() async => await _call<bool>('hasParakeet') ?? false;
+
+  /// Transcribes a saved WAV or compressed voice-note file with the bundled
+  /// speech model. Returns `{status, text?, detail?}`; null off Android.
+  Future<Map<Object?, Object?>?> transcribeRecordingFile(String path) =>
+      _call<Map<Object?, Object?>>('transcribeRecording', {'path': path});
 
   /// Read the switch, or change it for the next native conversation.
   Future<bool?> localPlaceNames({bool? enabled}) =>
@@ -165,8 +205,7 @@ class ExaVoice {
   /// Takes the microphone for a conversation, or joins the one "Hey Exa"
   /// already started. Returns the session id, or 0 when unavailable. Renew
   /// it within a minute or it is released.
-  Future<int> beginListening() async =>
-      await _call<int>('beginListening') ?? 0;
+  Future<int> beginListening() async => await _call<int>('beginListening') ?? 0;
 
   /// Practice must never join an existing conversation.
   Future<int> beginPractice() async => await _call<int>('beginPractice') ?? 0;
@@ -215,16 +254,15 @@ class ExaVoice {
     String? speak,
     String? followUpId,
     bool ring = false,
-  }) =>
-      _call<String>('postFollowUp', {
-        'notification_id': notificationId,
-        'title': title,
-        'body': body,
-        'prompt': prompt,
-        'speak': speak,
-        'follow_up_id': followUpId,
-        'ring': ring,
-      });
+  }) => _call<String>('postFollowUp', {
+    'notification_id': notificationId,
+    'title': title,
+    'body': body,
+    'prompt': prompt,
+    'speak': speak,
+    'follow_up_id': followUpId,
+    'ring': ring,
+  });
 
   Future<void> cancelFollowUp(int notificationId) =>
       _call<void>('cancelFollowUp', {'notification_id': notificationId});
@@ -248,16 +286,32 @@ class ExaVoice {
   /// model heard it. [keywords] are the lines to check the take against
   /// (the stored ones when null). The wake listener pauses meanwhile.
   Future<WakeTake> learnWakeWord({String? keywords}) async {
-    final raw = await _call<Map<Object?, Object?>>(
-        'learnWakeWord', {'keywords': keywords});
+    final raw = await _call<Map<Object?, Object?>>('learnWakeWord', {
+      'keywords': keywords,
+    });
     return WakeTake(raw ?? const {'error': 'Not available on this device.'});
   }
 
   Future<VoiceStatus> setWakeWordEnabled(bool enabled) async {
-    final raw = await _call<Map<Object?, Object?>>(
-        'setWakeWordEnabled', {'enabled': enabled});
+    final raw = await _call<Map<Object?, Object?>>('setWakeWordEnabled', {
+      'enabled': enabled,
+    });
     return raw == null ? VoiceStatus.unavailable : VoiceStatus(raw);
   }
+
+  /// Opt-in conversation/call recording. Enabling starts the same microphone
+  /// foreground service the wake phrase uses; disabling finalizes any active
+  /// segment and stops the service when the wake phrase is off too.
+  Future<VoiceStatus> setRecordingEnabled(bool enabled) async {
+    final raw = await _call<Map<Object?, Object?>>('setRecordingEnabled', {
+      'enabled': enabled,
+    });
+    return raw == null ? VoiceStatus.unavailable : VoiceStatus(raw);
+  }
+
+  /// Path of the native recording spool file, used by the background isolate
+  /// to drain announcements without a platform channel. Null off Android.
+  Future<String?> recordingSpoolPath() => _call<String>('recordingSpoolPath');
 
   Future<void> ensureWakeWord() => _call<void>('ensureWakeWord');
   Future<void> pauseWakeWord() => _call<void>('pauseWakeWord');

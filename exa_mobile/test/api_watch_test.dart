@@ -57,36 +57,43 @@ void main() {
       ];
       expect(ApiWatchDiff.extractItems(records), records);
       expect(ApiWatchDiff.extractItems({'data': records}), records);
-      expect(ApiWatchDiff.extractItems({'meta': {}, 'stuff': records}), records);
       expect(
-          ApiWatchDiff.extractItems({
-            'data': {'items': records},
-          }),
-          records);
+        ApiWatchDiff.extractItems({'meta': {}, 'stuff': records}),
+        records,
+      );
+      expect(
+        ApiWatchDiff.extractItems({
+          'data': {'items': records},
+        }),
+        records,
+      );
       expect(ApiWatchDiff.extractItems({'total': 3}), isNull);
       expect(ApiWatchDiff.extractItems([1, 2]), isNull);
     });
 
     test('guesses the field that identifies a record', () {
       expect(
-          ApiWatchDiff.guessIdField([
-            {'id': 1, 'name': 'a'},
-            {'id': 2, 'name': 'a'},
-          ]),
-          'id');
+        ApiWatchDiff.guessIdField([
+          {'id': 1, 'name': 'a'},
+          {'id': 2, 'name': 'a'},
+        ]),
+        'id',
+      );
       expect(
-          ApiWatchDiff.guessIdField([
-            {'status': 'open', 'OrderNumber': 'SO-1'},
-            {'status': 'open', 'OrderNumber': 'SO-2'},
-          ]),
-          'OrderNumber');
+        ApiWatchDiff.guessIdField([
+          {'status': 'open', 'OrderNumber': 'SO-1'},
+          {'status': 'open', 'OrderNumber': 'SO-2'},
+        ]),
+        'OrderNumber',
+      );
       // Not unique: nothing to go on.
       expect(
-          ApiWatchDiff.guessIdField([
-            {'id': 1},
-            {'id': 1},
-          ]),
-          isNull);
+        ApiWatchDiff.guessIdField([
+          {'id': 1},
+          {'id': 1},
+        ]),
+        isNull,
+      );
     });
 
     test('ignores fields that change on every save, but not look-alikes', () {
@@ -117,7 +124,10 @@ void main() {
         {'id': 'C', 'status': 'open'},
       ]);
       final delta = ApiWatchDiff.diff(
-          previous: before, current: after, currentMetrics: const {'count': 2});
+        previous: before,
+        current: after,
+        currentMetrics: const {'count': 2},
+      );
       expect(delta.added.single['id'], 'C');
       expect(delta.removed.single['id'], 'B');
       expect(delta.changed.single, {
@@ -129,7 +139,10 @@ void main() {
       expect(delta.summary(), '1 new, 1 changed, 1 gone');
 
       final same = ApiWatchDiff.diff(
-          previous: before, current: before, currentMetrics: const {'count': 2});
+        previous: before,
+        current: before,
+        currentMetrics: const {'count': 2},
+      );
       expect(same.isEmpty, isTrue);
     });
 
@@ -166,12 +179,19 @@ void main() {
     });
 
     test('metrics total only the fields the user chose', () {
-      final (items, _) = ApiWatchDiff.reduce([
-        {'id': 1, 'amount': 10, 'qty': '2'},
-        {'id': 2, 'amount': 5.5, 'qty': 'n/a'},
-      ], idField: 'id', fields: ['amount', 'qty']);
-      expect(ApiWatchDiff.metrics(items, ['amount', 'qty']),
-          {'count': 2, 'amount': 15.5, 'qty': 2});
+      final (items, _) = ApiWatchDiff.reduce(
+        [
+          {'id': 1, 'amount': 10, 'qty': '2'},
+          {'id': 2, 'amount': 5.5, 'qty': 'n/a'},
+        ],
+        idField: 'id',
+        fields: ['amount', 'qty'],
+      );
+      expect(ApiWatchDiff.metrics(items, ['amount', 'qty']), {
+        'count': 2,
+        'amount': 15.5,
+        'qty': 2,
+      });
       expect(ApiWatchDiff.metrics(items, const []), {'count': 2});
     });
   });
@@ -192,8 +212,10 @@ void main() {
     setUp(() async {
       database = AppDatabase();
       await database.open(overridePath: inMemoryDatabasePath);
-      connections =
-          ApiConnectionRepository(database, secrets: InMemoryApiSecretStore());
+      connections = ApiConnectionRepository(
+        database,
+        secrets: InMemoryApiSecretStore(),
+      );
       watches = ApiWatchRepository(database);
       signals = BrainSignalRepository(database);
       sent = [];
@@ -205,8 +227,11 @@ void main() {
       client = MockClient((request) async {
         sent.add(request);
         if (request.url.path.endsWith('/orders')) {
-          return http.Response(jsonEncode({'data': orders}), status,
-              headers: {'content-type': 'application/json'});
+          return http.Response(
+            jsonEncode({'data': orders}),
+            status,
+            headers: {'content-type': 'application/json'},
+          );
         }
         return http.Response('{}', 404);
       });
@@ -233,75 +258,91 @@ void main() {
     tearDown(() => database.close());
 
     ApiWatchRunner runner() => ApiWatchRunner(
-          connections: connections,
-          watches: watches,
-          connector: ApiConnector(httpClient: client),
-          signals: signals,
+      connections: connections,
+      watches: watches,
+      connector: ApiConnector(httpClient: client),
+      signals: signals,
+    );
+
+    test(
+      'the first check records a baseline; a change becomes a signal',
+      () async {
+        final watch = await watches.create(
+          connectionId: erp.id,
+          operationName: 'list_orders',
+          title: 'Open orders',
+        );
+        expect((await runner().due()).map((w) => w.id), [watch.id]);
+
+        final first = await runner().check(watch);
+        expect(first.ok, isTrue, reason: first.error);
+        expect(first.firstCheck, isTrue);
+        final started = await signals.unconsumed();
+        expect(started.single.kind, ApiWatchRunner.kindStarted);
+        expect(started.single.title, contains('2 records'));
+        await signals.markConsumed([started.single.key]);
+        // Checked just now: not due again until the interval passes.
+        expect(await runner().due(), isEmpty);
+
+        // Nothing changed: nothing to say.
+        final quiet = await runner().check((await watches.getById(watch.id))!);
+        expect(quiet.delta!.isEmpty, isTrue);
+        expect(await signals.unconsumed(), isEmpty);
+
+        orders = [
+          {'number': 'SO-1', 'status': 'shipped', 'total': 100},
+          {'number': 'SO-3', 'status': 'open', 'total': 75},
+        ];
+        final changed = await runner().check(
+          (await watches.getById(watch.id))!,
+        );
+        expect(changed.signalRecorded, isTrue);
+        final change = (await signals.unconsumed()).single;
+        expect(change.kind, ApiWatchRunner.kindChange);
+        expect(
+          change.title,
+          'Open orders in Acme ERP: 1 new, 1 changed, 1 gone.',
+        );
+        expect(
+          change.externalContent,
+          isTrue,
+          reason: 'an untrusted system is outside content',
+        );
+        expect(change.data['id_field'], 'number');
+        expect(sent.every((r) => r.method == 'GET'), isTrue);
+      },
+    );
+
+    test(
+      'a failing watch is raised once and clears when it works again',
+      () async {
+        final watch = await watches.create(
+          connectionId: erp.id,
+          operationName: 'list_orders',
+          title: 'Open orders',
+        );
+        status = 500;
+        final failed = await runner().check(watch);
+        expect(failed.ok, isFalse);
+        expect((await watches.getById(watch.id))!.lastError, contains('500'));
+        await runner().check(watch);
+        final open = await signals.open();
+        expect(
+          open.where((s) => s.kind == ApiWatchRunner.kindFailing),
+          hasLength(1),
         );
 
-    test('the first check records a baseline; a change becomes a signal',
-        () async {
-      final watch = await watches.create(
-        connectionId: erp.id,
-        operationName: 'list_orders',
-        title: 'Open orders',
-      );
-      expect((await runner().due()).map((w) => w.id), [watch.id]);
-
-      final first = await runner().check(watch);
-      expect(first.ok, isTrue, reason: first.error);
-      expect(first.firstCheck, isTrue);
-      final started = await signals.unconsumed();
-      expect(started.single.kind, ApiWatchRunner.kindStarted);
-      expect(started.single.title, contains('2 records'));
-      await signals.markConsumed([started.single.key]);
-      // Checked just now: not due again until the interval passes.
-      expect(await runner().due(), isEmpty);
-
-      // Nothing changed: nothing to say.
-      final quiet = await runner().check((await watches.getById(watch.id))!);
-      expect(quiet.delta!.isEmpty, isTrue);
-      expect(await signals.unconsumed(), isEmpty);
-
-      orders = [
-        {'number': 'SO-1', 'status': 'shipped', 'total': 100},
-        {'number': 'SO-3', 'status': 'open', 'total': 75},
-      ];
-      final changed = await runner().check((await watches.getById(watch.id))!);
-      expect(changed.signalRecorded, isTrue);
-      final change = (await signals.unconsumed()).single;
-      expect(change.kind, ApiWatchRunner.kindChange);
-      expect(change.title, 'Open orders in Acme ERP: 1 new, 1 changed, 1 gone.');
-      expect(change.externalContent, isTrue,
-          reason: 'an untrusted system is outside content');
-      expect(change.data['id_field'], 'number');
-      expect(sent.every((r) => r.method == 'GET'), isTrue);
-    });
-
-    test('a failing watch is raised once and clears when it works again',
-        () async {
-      final watch = await watches.create(
-        connectionId: erp.id,
-        operationName: 'list_orders',
-        title: 'Open orders',
-      );
-      status = 500;
-      final failed = await runner().check(watch);
-      expect(failed.ok, isFalse);
-      expect((await watches.getById(watch.id))!.lastError, contains('500'));
-      await runner().check(watch);
-      final open = await signals.open();
-      expect(open.where((s) => s.kind == ApiWatchRunner.kindFailing),
-          hasLength(1));
-
-      status = 200;
-      expect((await runner().check(watch)).ok, isTrue);
-      expect((await watches.getById(watch.id))!.lastError, isNull);
-      expect(
-          (await signals.open())
-              .where((s) => s.kind == ApiWatchRunner.kindFailing),
-          isEmpty);
-    });
+        status = 200;
+        expect((await runner().check(watch)).ok, isTrue);
+        expect((await watches.getById(watch.id))!.lastError, isNull);
+        expect(
+          (await signals.open()).where(
+            (s) => s.kind == ApiWatchRunner.kindFailing,
+          ),
+          isEmpty,
+        );
+      },
+    );
 
     test('a watch never calls an operation that writes', () async {
       final watch = await watches.create(
@@ -315,8 +356,7 @@ void main() {
       expect(sent, isEmpty);
     });
 
-    test('the agent can start, list and stop a watch - reads only',
-        () async {
+    test('the agent can start, list and stop a watch - reads only', () async {
       final notifications = NotificationService();
       final mailAccounts = MailAccountRepository(database);
       final emails = EmailRepository(database);
@@ -344,8 +384,10 @@ void main() {
         apiConnector: ApiConnector(httpClient: client),
       );
 
-      final write = await registry.execute('create_api_watch',
-          {'connection': 'erp', 'operation': 'create_order'});
+      final write = await registry.execute('create_api_watch', {
+        'connection': 'erp',
+        'operation': 'create_order',
+      });
       expect(write.success, isFalse);
       expect(write.error, contains('Only read operations'));
 
@@ -356,16 +398,19 @@ void main() {
       });
       expect(created.success, isTrue, reason: created.error);
       expect((created.data! as Map)['title'], 'Open sales orders');
-      final again = await registry.execute('create_api_watch',
-          {'connection': 'erp', 'operation': 'list_orders'});
+      final again = await registry.execute('create_api_watch', {
+        'connection': 'erp',
+        'operation': 'list_orders',
+      });
       expect((again.data! as Map)['already_watching'], isTrue);
 
       final listed = await registry.execute('list_api_watches', {});
       expect(listed.success, isTrue);
       expect(jsonEncode(listed.data), contains('Open sales orders'));
 
-      final removed = await registry.execute(
-          'delete_api_watch', {'id': (created.data! as Map)['id']});
+      final removed = await registry.execute('delete_api_watch', {
+        'id': (created.data! as Map)['id'],
+      });
       expect(removed.success, isTrue, reason: removed.error);
       expect(await watches.list(), isEmpty);
       expect(sent, isEmpty, reason: 'setting up a watch calls nothing');
@@ -375,8 +420,10 @@ void main() {
       final settings = SettingsRepository(database);
       await BrainSettings.setFlag(settings, BrainSettings.keyPlanDay, false);
       await BrainSettings.setFlag(settings, BrainSettings.keyPlanWeek, false);
-      final pass =
-          BrainPass(database: database, connector: ApiConnector(httpClient: client));
+      final pass = BrainPass(
+        database: database,
+        connector: ApiConnector(httpClient: client),
+      );
       final result = await pass.run(force: true);
       expect(result.approvalsAdded, 1);
       final waiting = await ApprovalRepository(database).listWaiting();
@@ -390,8 +437,7 @@ void main() {
       expect(sent, isEmpty);
     });
 
-    test('the pass checks due watches and thinks about what changed',
-        () async {
+    test('the pass checks due watches and thinks about what changed', () async {
       final settings = SettingsRepository(database);
       await BrainSettings.setFlag(settings, BrainSettings.keyPlanDay, false);
       await BrainSettings.setFlag(settings, BrainSettings.keyPlanWeek, false);
@@ -400,8 +446,10 @@ void main() {
         operationName: 'list_orders',
         title: 'Open orders',
       );
-      final pass =
-          BrainPass(database: database, connector: ApiConnector(httpClient: client));
+      final pass = BrainPass(
+        database: database,
+        connector: ApiConnector(httpClient: client),
+      );
       final result = await pass.run(force: true);
       expect(result.watchesChecked, 1);
       expect(result.insightsAdded, 1, reason: 'the "now watching" note');
@@ -419,8 +467,12 @@ void main() {
     await TaskRepository(fresh).create(title: 'Existing task');
     // Take it back to how v27 left it.
     for (final table in [
-      'api_snapshots', 'api_watches', 'approvals', 'insights',
-      'brain_signals', 'agent_activity',
+      'api_snapshots',
+      'api_watches',
+      'approvals',
+      'insights',
+      'brain_signals',
+      'agent_activity',
     ]) {
       await fresh.db.execute('DROP TABLE $table');
     }
@@ -431,24 +483,32 @@ void main() {
     final db = AppDatabase();
     await db.open(overridePath: path);
     final version = await db.db.rawQuery('PRAGMA user_version');
-    // v28, v29 (the fast decision log) and v30 (merged split chats) run on
-    // top.
-    expect(version.first.values.first, 30);
+    // v28, v29 (the fast decision log), v30 (merged split chats), v31 (saved
+    // recordings) and v32 (automatic recording task proposals) run on top.
+    expect(version.first.values.first, 32);
     final tables = {
-      for (final row in await db.db
-          .rawQuery("SELECT name FROM sqlite_master WHERE type = 'table'"))
+      for (final row in await db.db.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type = 'table'",
+      ))
         row['name'],
     };
     expect(
-        tables,
-        containsAll([
-          'agent_activity', 'brain_signals', 'insights', 'approvals',
-          'api_watches', 'api_snapshots',
-        ]));
+      tables,
+      containsAll([
+        'agent_activity',
+        'brain_signals',
+        'insights',
+        'approvals',
+        'api_watches',
+        'api_snapshots',
+      ]),
+    );
     final task = (await TaskRepository(db).list()).single;
     expect(task.title, 'Existing task');
     expect(task.estimateMinutes, isNull);
-    final updated = await TaskRepository(db).update(task.id, estimateMinutes: 45);
+    final updated = await TaskRepository(
+      db,
+    ).update(task.id, estimateMinutes: 45);
     expect(updated?.estimateMinutes, 45);
     await db.close();
     await dir.delete(recursive: true);

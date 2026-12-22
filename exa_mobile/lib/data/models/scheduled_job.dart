@@ -140,6 +140,43 @@ class ScheduledJob {
   bool get waitsForEmail =>
       onlyIf == onlyIfNewEmail || onlyIf == onlyIfNewInbound;
 
+  /// [reportMode]: the user wants its result every time it runs.
+  static const reportAlways = 'always';
+
+  /// [reportMode]: it watches for something and only matters when it finds it.
+  static const reportWhenFound = 'when_found';
+
+  /// Whether this task's result is always told, or only when something was
+  /// found. Null until decided (see `ReportModes.settle`). Kept in the
+  /// schedule rule beside `only_if`.
+  String? get reportMode {
+    final value = scheduleRule['report'];
+    return value == reportAlways || value == reportWhenFound
+        ? value as String
+        : null;
+  }
+
+  /// Whether the user picked [reportMode], rather than Exa working it out.
+  bool get reportChosenByUser =>
+      reportMode != null && scheduleRule['report_by'] == 'user';
+
+  /// The schedule-rule entries that hold a report mode.
+  static Map<String, Object?> reportRule(String mode, {required bool byUser}) =>
+      {'report': mode, 'report_by': byUser ? 'user' : 'exa'};
+
+  static String describeReport(String? mode) => switch (mode) {
+        reportAlways => 'Tells you the result every time',
+        reportWhenFound => "Only tells you when something's found",
+        _ => 'Exa works out when to tell you on the next run',
+      };
+
+  /// When it runs, in words ("every 5 minutes").
+  String get scheduleInWords => switch (scheduleRule['type']) {
+        'weekly' => 'every week',
+        'interval' => 'every ${scheduleRule['minutes'] ?? 30} minutes',
+        _ => 'every day at ${scheduleRule['time'] ?? '07:30'}',
+      };
+
   /// [onlyIf] in words, for the Jobs screen. Null when there is none.
   static String? describeOnlyIf(String? condition) => switch (condition) {
         onlyIfNewMessages => 'Only runs when new chat messages are waiting',

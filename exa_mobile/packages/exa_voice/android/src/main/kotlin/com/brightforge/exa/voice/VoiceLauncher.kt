@@ -38,6 +38,22 @@ object VoiceLauncher {
     const val CHANNEL_FOLLOW_UPS = "exa_follow_ups"
     private const val CHANNEL_FOLLOW_UPS_NAME = "Exa follow-ups"
 
+    /**
+     * Intent that brings the app forward, optionally deep-linked to an in-app
+     * route via the `exa_route` extra MainActivity consumes and pushes to Dart.
+     */
+    fun appIntent(context: Context, route: String? = null): Intent {
+        val intent = context.packageManager.getLaunchIntentForPackage(context.packageName)
+            ?: Intent().setClassName(context.packageName, "com.brightforge.exa.MainActivity")
+        intent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP,
+        )
+        if (route != null) intent.putExtra("exa_route", route)
+        return intent
+    }
+
     fun sessionIntent(
         context: Context,
         mode: String,

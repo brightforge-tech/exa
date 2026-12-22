@@ -27,12 +27,11 @@ class _PrivacyStats {
   });
 }
 
-final _statsProvider =
-    FutureProvider.autoDispose<_PrivacyStats>((ref) async {
+final _statsProvider = FutureProvider.autoDispose<_PrivacyStats>((ref) async {
   final db = ref.watch(appDatabaseProvider).db;
   Future<int> count(String table) async =>
-      ((await db.rawQuery('SELECT COUNT(*) AS c FROM $table'))
-          .first['c'] as int?) ??
+      ((await db.rawQuery('SELECT COUNT(*) AS c FROM $table')).first['c']
+          as int?) ??
       0;
   return _PrivacyStats(
     toolCalls: await count('tool_calls'),
@@ -65,30 +64,33 @@ class PrivacyScreen extends ConsumerWidget {
             leading: Icon(Icons.storage),
             title: Text('Local data only'),
             subtitle: Text(
-                'Tasks, reminders, schedule, and chat live in an on-device '
-                'SQLite database. Nothing syncs to a server.'),
+              'Tasks, reminders, schedule, and chat live in an on-device '
+              'SQLite database. Nothing syncs to a server.',
+            ),
           ),
           const ListTile(
             leading: Icon(Icons.cloud_upload_outlined),
             title: Text('What leaves the device'),
             subtitle: Text(
-                'Your chat messages, task/reminder/schedule data the agent '
-                'reads, emails you added for digestion, and browser pages '
-                'you explicitly shared are sent to api.anthropic.com when '
-                'you talk to Exa. The API key is stored in secure '
-                'storage.'),
+              'Your chat messages, task/reminder/schedule data the agent '
+              'reads, emails you added for digestion, and browser pages '
+              'you explicitly shared are sent to api.anthropic.com when '
+              'you talk to Exa. The API key is stored in secure '
+              'storage.',
+            ),
           ),
           if (stats != null)
             ListTile(
               leading: const Icon(Icons.insights),
               title: const Text('Current footprint'),
               subtitle: Text(
-                  '${stats.toolCalls} tool calls logged - '
-                  '${stats.behaviors} behavior rules - '
-                  '${stats.sharedPages} shared pages - '
-                  '${stats.emails} added emails - '
-                  '${stats.accounts} connected accounts - '
-                  '${stats.auditEntries} audit entries'),
+                '${stats.toolCalls} tool calls logged - '
+                '${stats.behaviors} behavior rules - '
+                '${stats.sharedPages} shared pages - '
+                '${stats.emails} added emails - '
+                '${stats.accounts} connected accounts - '
+                '${stats.auditEntries} audit entries',
+              ),
             ),
           const Divider(),
           const Padding(
@@ -145,6 +147,8 @@ class PrivacyScreen extends ConsumerWidget {
       'agent_behavior_versions',
       'behavior_change_requests',
       'chat_messages',
+      'recordings',
+      'transcripts',
       'audit_logs',
     ];
     final export = <String, Object?>{
@@ -156,23 +160,23 @@ class PrivacyScreen extends ConsumerWidget {
     }
 
     final directory = await getTemporaryDirectory();
-    final stamp =
-        DateFormat('yyyyMMdd-HHmmss').format(DateTime.now());
+    final stamp = DateFormat('yyyyMMdd-HHmmss').format(DateTime.now());
     final file = File('${directory.path}/exa-export-$stamp.json');
     await file.writeAsString(
-        const JsonEncoder.withIndent('  ').convert(export));
+      const JsonEncoder.withIndent('  ').convert(export),
+    );
 
     await ref
         .read(auditRepositoryProvider)
         .log('user', 'data_exported', detail: {'file': file.path});
 
-    final result = await Share.shareXFiles(
-      [XFile(file.path, mimeType: 'application/json')],
-      subject: 'Exa data export',
-    );
+    final result = await Share.shareXFiles([
+      XFile(file.path, mimeType: 'application/json'),
+    ], subject: 'Exa data export');
     if (result.status == ShareResultStatus.dismissed) {
       messenger.showSnackBar(
-          SnackBar(content: Text('Export saved to ${file.path}')));
+        SnackBar(content: Text('Export saved to ${file.path}')),
+      );
     }
   }
 }

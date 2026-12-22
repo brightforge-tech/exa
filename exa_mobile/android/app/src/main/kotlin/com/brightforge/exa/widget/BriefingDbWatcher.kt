@@ -46,8 +46,11 @@ object BriefingDbWatcher {
         // nothing to watch and the next process start will try again.
         if (!dir.isDirectory) return
         appContext = context.applicationContext
-        val mask = FileObserver.MODIFY or FileObserver.CLOSE_WRITE or
-            FileObserver.MOVED_TO or FileObserver.DELETE
+        // Not CLOSE_WRITE: SQLite opens the WAL for writing even on a
+        // read-only connection, so the widget closing its own read counted as
+        // a change and redrew it every three seconds, all day. A real write
+        // is always a MODIFY.
+        val mask = FileObserver.MODIFY or FileObserver.MOVED_TO or FileObserver.DELETE
         observer = newObserver(dir, mask).also { it.startWatching() }
     }
 

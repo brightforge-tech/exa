@@ -137,6 +137,29 @@ class JobRepository {
     return getById(id);
   }
 
+  /// Stores when a task's result is told, leaving its next run alone (a new
+  /// `scheduleRule` through [update] would restart its clock). Never replaces
+  /// a mode that is already there: the user may have picked one meanwhile.
+  Future<void> settleReportMode(String id, String mode) =>
+      _database.db.transaction((txn) async {
+        final rows = await txn.query('scheduled_jobs',
+            where: 'id = ?', whereArgs: [id], limit: 1);
+        if (rows.isEmpty) return;
+        final job = ScheduledJob.fromRow(rows.first);
+        if (job.reportMode != null) return;
+        await txn.update(
+          'scheduled_jobs',
+          {
+            'schedule_rule': jsonEncode({
+              ...job.scheduleRule,
+              ...ScheduledJob.reportRule(mode, byUser: false),
+            }),
+          },
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+      });
+
   Future<void> setStatus(String id, String status) async {
     await _database.db.update(
       'scheduled_jobs',

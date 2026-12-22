@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:exa_voice/exa_voice.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 /// The recogniser calls, behind a seam so the timing rules can be tested
@@ -14,18 +15,40 @@ abstract class RecognizerPort {
   Future<void> stop();
 }
 
-class SpeechToTextPort implements RecognizerPort {
+/// Optional cleanup for recogniser ports that hold an audio route between
+/// [RecognizerPort.start] and [RecognizerPort.stop] calls. Kept separate so
+/// ports with nothing to release do not have to implement it.
+abstract class RecognizerCleanup {
+  Future<void> finish();
+}
+
+class SpeechToTextPort implements RecognizerPort, RecognizerCleanup {
   SpeechToTextPort(this._stt, {this.onDevice = false});
 
   final SpeechToText _stt;
   final bool onDevice;
+  bool _speakerRoute = false;
+
+  Future<void> _beginSpeakerRoute() async {
+    if (_speakerRoute) return;
+    _speakerRoute = true;
+    await const ExaVoice().beginSpeakerAudio();
+  }
+
+  Future<void> _endSpeakerRoute() async {
+    if (!_speakerRoute) return;
+    _speakerRoute = false;
+    await const ExaVoice().endSpeakerAudio();
+  }
 
   @override
   bool get isListening => _stt.isListening;
 
   @override
-  Future<void> start(void Function(String words, bool isFinal) onWords) =>
-      _stt.listen(
+  Future<void> start(void Function(String words, bool isFinal) onWords) async {
+    await _beginSpeakerRoute();
+    try {
+      await _stt.listen(
         onResult: (r) => onWords(r.recognizedWords, r.finalResult),
         listenOptions: SpeechListenOptions(
           onDevice: onDevice,
@@ -37,9 +60,23 @@ class SpeechToTextPort implements RecognizerPort {
           listenFor: const Duration(seconds: 120),
         ),
       );
+    } catch (_) {
+      await _endSpeakerRoute();
+      rethrow;
+    }
+  }
 
   @override
-  Future<void> stop() => _stt.stop();
+  Future<void> stop() async {
+    try {
+      await _stt.stop();
+    } finally {
+      await _endSpeakerRoute();
+    }
+  }
+
+  @override
+  Future<void> finish() => _endSpeakerRoute();
 }
 
 /// Hears one whole thing the user says, however many breaths it takes.
@@ -178,10 +215,19 @@ class UtteranceListener {
     quiet?.cancel();
     poll.cancel();
     ceiling.cancel();
-    if (_recognizer.isListening) {
-      try {
-        await _recognizer.stop();
-      } catch (_) {}
+    try {
+      if (_recognizer.isListening) {
+        try {
+          await _recognizer.stop();
+        } catch (_) {}
+      }
+    } finally {
+      // Even when the engine stopped itself at a pause, the listener may be
+      // ending here via silence, cancel or a ceiling: let the port release
+      // its audio route in every case.
+      if (_recognizer is RecognizerCleanup) {
+        await (_recognizer as RecognizerCleanup).finish();
+      }
     }
     _done = null;
     return _cancelled ? null : heard;

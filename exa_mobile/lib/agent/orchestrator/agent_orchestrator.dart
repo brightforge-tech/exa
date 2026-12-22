@@ -110,8 +110,9 @@ class AgentTurnResult {
   final String agentTurnId;
 
   /// True when the turn found nothing to tell the user about (see
-  /// [QuietTurn]): only checks ran, nothing new came in, nothing was made,
-  /// nothing failed. Computed on every turn; acted on only where the caller
+  /// [QuietTurn]): only checks ran, nothing new came in (or, for a scheduled
+  /// job, nothing the fast decision model thinks worth telling), nothing was
+  /// made, nothing failed. Computed on every turn; acted on only where the caller
   /// asked (a scheduled job skips its chat card and notification).
   final bool wasQuiet;
 
@@ -314,6 +315,10 @@ class AgentOrchestrator {
   /// history. The text is still returned and [AgentTurnResult.wasQuiet] says
   /// why nothing was posted. Meant for recurring jobs, where a "nothing new"
   /// card every five minutes is noise; a chat turn always gets its answer.
+  /// [alwaysReport] turns that off for a task whose result the user wants
+  /// every time. [watchTask] is the instruction of a task that only matters
+  /// when it finds something: a run that merely looked is then judged against
+  /// it, and is quiet when it found nothing.
   ///
   /// [isolated] runs the turn with no conversational carry-over: no replayed
   /// chat history, no topic capsule, no active-entity context, and no
@@ -339,6 +344,8 @@ class AgentOrchestrator {
     void Function(String delta)? onDelta,
     bool persistUserMessage = true,
     bool suppressQuietChatMessage = false,
+    bool alwaysReport = false,
+    String? watchTask,
     Map<String, Object?>? assistantMeta,
     Map<String, Object?>? userMeta,
     bool requireVision = false,
@@ -369,6 +376,8 @@ class AgentOrchestrator {
         onDelta: onDelta,
         persistUserMessage: persistUserMessage,
         suppressQuietChatMessage: suppressQuietChatMessage,
+        alwaysReport: alwaysReport,
+        watchTask: watchTask,
         assistantMeta: assistantMeta,
         userMeta: userMeta,
         requireVision: requireVision,
@@ -447,6 +456,8 @@ class AgentOrchestrator {
     void Function(String delta)? onDelta,
     bool persistUserMessage = true,
     bool suppressQuietChatMessage = false,
+    bool alwaysReport = false,
+    String? watchTask,
     Map<String, Object?>? assistantMeta,
     Map<String, Object?>? userMeta,
     bool requireVision = false,
@@ -2563,8 +2574,23 @@ class AgentOrchestrator {
       // Nothing to tell the user about? Decided from the records, so a
       // scheduled job can stay silent without trusting the model's opinion
       // of its own run. Persisting is skipped only when the caller asked.
-      final quiet = QuietTurn.isQuiet(
-          contract: contract, report: report, records: records);
+      var quiet = !alwaysReport &&
+          QuietTurn.isQuiet(
+              contract: contract, report: report, records: records);
+      // A task that only matters when it finds something, on a run that
+      // looked and changed nothing: the fast decision model says whether it
+      // found it. Without a clear no from it, the card is posted.
+      if (!quiet &&
+          !alwaysReport &&
+          !ranNothing &&
+          watchTask != null &&
+          suppressQuietChatMessage &&
+          fastRouter != null &&
+          QuietTurn.onlyLooked(
+              contract: contract, report: report, records: records)) {
+        quiet = !await fastRouter!
+            .taskWorthTelling(task: watchTask, result: text);
+      }
       text = await _deliver(text, constraints: behaviorPlan.validators,
           // A run that did nothing is not news either; its caller gets
           // [AgentTurnResult.didNothing] and decides what that means.

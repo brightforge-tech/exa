@@ -41,7 +41,25 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
   final List<Attachment> _pending = [];
   bool _speechReady = false;
   bool _listening = false;
+  bool _speakerRoute = false;
+
+  Future<void> _beginSpeakerRoute() async {
+    if (_speakerRoute) return;
+    _speakerRoute = true;
+    await const ExaVoice().beginSpeakerAudio();
+  }
+
+  Future<void> _endSpeakerRoute() async {
+    if (!_speakerRoute) return;
+    _speakerRoute = false;
+    await const ExaVoice().endSpeakerAudio();
+  }
+
   late final AppLifecycleListener _lifecycle;
+
+  /// Held because `ref` can't be used in [dispose]: throwing there leaves the
+  /// whole tab shell half torn down, and the app grey until it is restarted.
+  late final SpeechOutput _speechOutput;
 
   /// Whatever was already in the composer when recognition started, plus every
   /// utterance finalized since. The recognizer's `recognizedWords` only covers
@@ -104,8 +122,9 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
 
   /// Hears each conversation turn to its real end: the recogniser stops at
   /// the first short pause, which cut people off mid-sentence.
-  late UtteranceListener _utterances =
-      UtteranceListener(SpeechToTextPort(_speech));
+  late UtteranceListener _utterances = UtteranceListener(
+    SpeechToTextPort(_speech),
+  );
 
   /// True while [_utterances] owns the recogniser, so the engine's own
   /// stop and error callbacks - which it restarts through - are ignored.
@@ -153,7 +172,9 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
       _utterances = UtteranceListener(SpeechToTextPort(_speech));
       if (localRecognizer) {
         _playback = BargeInPlayback(
-            SpeechToTextPort(_speech, onDevice: true), speech);
+          SpeechToTextPort(_speech, onDevice: true),
+          speech,
+        );
       }
     }
     setState(() => _conversationMode = true);
@@ -178,13 +199,15 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
       finalSilence: _native != null
           ? const Duration(milliseconds: 500)
           : _servers == null
-              ? null
-              : const Duration(milliseconds: 750),
+          ? null
+          : const Duration(milliseconds: 750),
       fastFinal: (words) =>
           mounted &&
           _pending.isEmpty &&
           ((_turn?.prepare(_withSpeech(words)) ?? false) ||
-              ref.read(chatControllerProvider.notifier).isScheduleRead(_withSpeech(words))),
+              ref
+                  .read(chatControllerProvider.notifier)
+                  .isScheduleRead(_withSpeech(words))),
       onWords: (words) {
         if (!mounted) return;
         final text = _withSpeech(words);
@@ -262,6 +285,7 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
   @override
   void initState() {
     super.initState();
+    _speechOutput = ref.read(speechOutputProvider);
     // When the app returns to the foreground (e.g. tapping a morning-brief
     // notification), reload so any brief a background job posted appears.
     _lifecycle = AppLifecycleListener(
@@ -312,8 +336,9 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
         selection: TextSelection.collapsed(offset: combined.length),
       );
     }
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(outcome.banner)));
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(outcome.banner)));
   }
 
   @override
@@ -328,7 +353,8 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
     _conversationMode = false;
     _playback?.cancel();
     unawaited(_native?.close());
-    ref.read(speechOutputProvider).stop();
+    unawaited(_speechOutput.stop());
+    unawaited(_endSpeakerRoute());
     _speech.stop();
     _speech.cancel();
     _inputController.dispose();
@@ -357,15 +383,21 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
           _finishVoiceMessage();
         } else if (_wantListening) {
           _restartListening();
-        } else if (mounted) {
-          setState(() => _listening = false);
+        } else {
+          unawaited(_endSpeakerRoute());
+          if (mounted) setState(() => _listening = false);
         }
       },
     );
     if (!_speechReady && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('Voice input is unavailable - check the '
-              'microphone permission.')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Voice input is unavailable - check the '
+            'microphone permission.',
+          ),
+        ),
+      );
     }
     return _speechReady;
   }
@@ -385,28 +417,34 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
   }
 
   Future<void> _listenOnce() async {
-    await _speech.listen(
-      onResult: (result) {
-        if (!mounted) return;
-        final text = _withSpeech(result.recognizedWords);
-        _inputController.value = TextEditingValue(
-          text: text,
-          selection: TextSelection.collapsed(offset: text.length),
-        );
-        // Bank each finished utterance so the next one - in this session or in
-        // the one that replaces it after a pause - appends instead of
-        // overwriting. Recording continues either way; only the stop button
-        // ends it.
-        if (result.finalResult) _speechBase = text;
-      },
-      listenOptions: SpeechListenOptions(
-        partialResults: true,
-        listenMode: ListenMode.dictation,
-        // Generous pause; we auto-restart anyway, so this just reduces churn.
-        // No listenFor cap - the recording runs until the user stops it.
-        pauseFor: const Duration(seconds: 8),
-      ),
-    );
+    await _beginSpeakerRoute();
+    try {
+      await _speech.listen(
+        onResult: (result) {
+          if (!mounted) return;
+          final text = _withSpeech(result.recognizedWords);
+          _inputController.value = TextEditingValue(
+            text: text,
+            selection: TextSelection.collapsed(offset: text.length),
+          );
+          // Bank each finished utterance so the next one - in this session or in
+          // the one that replaces it after a pause - appends instead of
+          // overwriting. Recording continues either way; only the stop button
+          // ends it.
+          if (result.finalResult) _speechBase = text;
+        },
+        listenOptions: SpeechListenOptions(
+          partialResults: true,
+          listenMode: ListenMode.dictation,
+          // Generous pause; we auto-restart anyway, so this just reduces churn.
+          // No listenFor cap - the recording runs until the user stops it.
+          pauseFor: const Duration(seconds: 8),
+        ),
+      );
+    } catch (_) {
+      await _endSpeakerRoute();
+      rethrow;
+    }
   }
 
   void _onSpeechStatus(String status) {
@@ -419,8 +457,9 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
     }
     if (_wantListening) {
       _restartListening();
-    } else if (mounted) {
-      setState(() => _listening = false);
+    } else {
+      unawaited(_endSpeakerRoute());
+      if (mounted) setState(() => _listening = false);
     }
   }
 
@@ -433,12 +472,16 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
     _speechBase = _inputController.text.trim();
     _voiceMessageMode = true;
     _voiceSilenceRetries = _voiceSilenceRetryLimit;
-    _wantListening = false; // one session; the status callback sends, not restarts
+    _wantListening =
+        false; // one session; the status callback sends, not restarts
     setState(() => _listening = true);
     await _listenForVoiceMessage();
   }
 
-  Future<void> _listenForVoiceMessage() => _speech.listen(
+  Future<void> _listenForVoiceMessage() async {
+    await _beginSpeakerRoute();
+    try {
+      await _speech.listen(
         onResult: (result) {
           if (!mounted) return;
           final text = _withSpeech(result.recognizedWords);
@@ -451,8 +494,7 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
           if (result.finalResult) {
             _speechBase = text;
             if (text.trim().isNotEmpty) {
-              _voiceSendTimer =
-                  Timer(_voiceSendGrace, _completeVoiceMessage);
+              _voiceSendTimer = Timer(_voiceSendGrace, _completeVoiceMessage);
             }
           }
         },
@@ -464,6 +506,11 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
           listenFor: const Duration(seconds: 60),
         ),
       );
+    } catch (_) {
+      await _endSpeakerRoute();
+      rethrow;
+    }
+  }
 
   /// Ends a voice-message session and sends what was dictated (once). A
   /// session that heard nothing at all gets another window first - see
@@ -488,6 +535,7 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
     _voiceSendTimer?.cancel();
     _voiceSendTimer = null;
     _speech.stop();
+    unawaited(_endSpeakerRoute());
     if (mounted) setState(() => _listening = false);
     if (_inputController.text.trim().isNotEmpty) {
       _send();
@@ -533,7 +581,11 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
     // words in the composer to review rather than firing them off.
     _voiceMessageMode = false;
     _voiceSendTimer?.cancel();
-    await _speech.stop();
+    try {
+      await _speech.stop();
+    } finally {
+      await _endSpeakerRoute();
+    }
     // Keep a trailing partial that never got a final result.
     _speechBase = _inputController.text.trim();
     if (mounted) setState(() => _listening = false);
@@ -567,7 +619,9 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
     setState(() => _pending.clear());
 
     final turn = _turn;
-    final result = await ref.read(chatControllerProvider.notifier).send(
+    final result = await ref
+        .read(chatControllerProvider.notifier)
+        .send(
           text,
           attachments: attachments,
           voiceReply: _conversationMode ? turn?.reply : null,
@@ -590,7 +644,8 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
         await _replyAloud(reply);
       } else {
         await _endConversation(
-            farewell: 'Sorry, something went wrong. Check the chat.');
+          farewell: 'Sorry, something went wrong. Check the chat.',
+        );
       }
       return;
     }
@@ -619,21 +674,24 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
       setState(() => _pending.addAll(picked));
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Could not pick a file: $e')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not pick a file: $e')));
       }
     }
   }
 
   static IconData _attachmentIcon(Attachment a) => switch (a.kind) {
-        'image' => Icons.image_outlined,
-        'pdf' => Icons.picture_as_pdf_outlined,
-        'office' => Icons.description_outlined,
-        _ => Icons.text_snippet_outlined,
-      };
+    'image' => Icons.image_outlined,
+    'pdf' => Icons.picture_as_pdf_outlined,
+    'office' => Icons.description_outlined,
+    _ => Icons.text_snippet_outlined,
+  };
 
   Future<bool> _confirmToolCall(
-      String toolName, Map<String, Object?> input) async {
+    String toolName,
+    Map<String, Object?> input,
+  ) async {
     final approved = await showDialog<bool>(
       context: context,
       // Use the root navigator so the prompt appears over whatever screen the
@@ -644,7 +702,8 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
       builder: (context) => AlertDialog(
         title: const Text('Exa wants to run a sensitive action'),
         content: Text(
-            'Tool: $toolName\n\n${_describeInput(input)}\n\nAllow this?'),
+          'Tool: $toolName\n\n${_describeInput(input)}\n\nAllow this?',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -660,9 +719,8 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
     return approved ?? false;
   }
 
-  static String _describeInput(Map<String, Object?> input) => input.entries
-      .map((entry) => '${entry.key}: ${entry.value}')
-      .join('\n');
+  static String _describeInput(Map<String, Object?> input) =>
+      input.entries.map((entry) => '${entry.key}: ${entry.value}').join('\n');
 
   void _scrollToBottom() {
     // The message list is built with reverse: true, so scroll offset 0 is
@@ -714,8 +772,8 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
             onPressed: chatState.sending && !_conversationMode
                 ? null
                 : _conversationMode
-                    ? () => _endConversation()
-                    : _startConversation,
+                ? () => _endConversation()
+                : _startConversation,
           ),
           IconButton(
             tooltip: 'Clear conversation',
@@ -738,8 +796,9 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
               if (mounted) context.push(route);
             },
             onDigestEmails: () => _send(
-                'Digest my new emails: pull out any tasks, meetings, and '
-                'deadlines, give me a short rundown, and mark them digested.'),
+              'Digest my new emails: pull out any tasks, meetings, and '
+              'deadlines, give me a short rundown, and mark them digested.',
+            ),
             onAnswer: _send,
           ),
           Expanded(
@@ -754,11 +813,12 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
                     padding: const EdgeInsets.all(12),
                     itemCount: chatState.messages.length,
                     itemBuilder: (context, index) => _MessageBubble(
-                        message: chatState
-                            .messages[chatState.messages.length - 1 - index],
-                        onAction: _onMessageAction,
-                        onSpeak: (text) =>
-                            ref.read(speechOutputProvider).speak(text)),
+                      message: chatState
+                          .messages[chatState.messages.length - 1 - index],
+                      onAction: _onMessageAction,
+                      onSpeak: (text) =>
+                          ref.read(speechOutputProvider).speak(text),
+                    ),
                   ),
           ),
           if (chatState.sending)
@@ -771,11 +831,11 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
                       children: [
                         const ExaOrb(size: 20, thinking: true),
                         const SizedBox(width: 10),
-                        Text('Exa is thinking...',
-                            style: Theme.of(context)
-                                .textTheme
-                                .bodySmall
-                                ?.copyWith(color: ExaColors.textSecondary)),
+                        Text(
+                          'Exa is thinking...',
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(color: ExaColors.textSecondary),
+                        ),
                       ],
                     ),
                   )
@@ -819,59 +879,66 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
                           tooltip: _listening
                               ? 'Stop listening'
                               : 'Speak to Exa',
-                          onPressed:
-                              chatState.sending ? null : _toggleListening,
+                          onPressed: chatState.sending
+                              ? null
+                              : _toggleListening,
                           icon: Icon(
                             _listening ? Icons.mic : Icons.mic_none,
                             color: _listening ? ExaColors.error : null,
                           ),
                         ),
-                    Expanded(
-                      child: TextField(
-                        controller: _inputController,
-                        decoration: InputDecoration(
-                          hintText: _listening
-                              ? (_conversationMode
-                                  ? "Listening... say 'goodbye' to finish"
-                                  : 'Listening...')
-                              : _conversationMode
+                        Expanded(
+                          child: TextField(
+                            controller: _inputController,
+                            decoration: InputDecoration(
+                              hintText: _listening
+                                  ? (_conversationMode
+                                        ? "Listening... say 'goodbye' to finish"
+                                        : 'Listening...')
+                                  : _conversationMode
                                   ? 'Exa is answering...'
                                   : 'Ask Exa anything...',
-                          filled: false,
-                          border: InputBorder.none,
-                          enabledBorder: InputBorder.none,
-                          focusedBorder: InputBorder.none,
-                          isDense: true,
-                          contentPadding:
-                              const EdgeInsets.symmetric(vertical: 10),
-                        ),
-                        textInputAction: TextInputAction.send,
-                        onSubmitted: (_) => _send(),
-                        enabled: !chatState.sending,
-                        minLines: 1,
-                        maxLines: 4,
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    GestureDetector(
-                      onTap: chatState.sending ? null : () => _send(),
-                      child: Container(
-                        width: 40,
-                        height: 40,
-                        decoration: BoxDecoration(
-                          gradient: ExaColors.accentGradient,
-                          shape: BoxShape.circle,
-                          boxShadow: [
-                            BoxShadow(
-                              color: ExaColors.accent.withValues(alpha: 0.45),
-                              blurRadius: 12,
+                              filled: false,
+                              border: InputBorder.none,
+                              enabledBorder: InputBorder.none,
+                              focusedBorder: InputBorder.none,
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                vertical: 10,
+                              ),
                             ),
-                          ],
+                            textInputAction: TextInputAction.send,
+                            onSubmitted: (_) => _send(),
+                            enabled: !chatState.sending,
+                            minLines: 1,
+                            maxLines: 4,
+                          ),
                         ),
-                        child: const Icon(Icons.arrow_upward,
-                            color: Colors.white, size: 20),
-                      ),
-                    ),
+                        const SizedBox(width: 4),
+                        GestureDetector(
+                          onTap: chatState.sending ? null : () => _send(),
+                          child: Container(
+                            width: 40,
+                            height: 40,
+                            decoration: BoxDecoration(
+                              gradient: ExaColors.accentGradient,
+                              shape: BoxShape.circle,
+                              boxShadow: [
+                                BoxShadow(
+                                  color: ExaColors.accent.withValues(
+                                    alpha: 0.45,
+                                  ),
+                                  blurRadius: 12,
+                                ),
+                              ],
+                            ),
+                            child: const Icon(
+                              Icons.arrow_upward,
+                              color: Colors.white,
+                              size: 20,
+                            ),
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -898,8 +965,11 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
                 avatar: Icon(_attachmentIcon(_pending[i]), size: 18),
                 label: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 160),
-                  child: Text(_pending[i].name,
-                      overflow: TextOverflow.ellipsis, maxLines: 1),
+                  child: Text(
+                    _pending[i].name,
+                    overflow: TextOverflow.ellipsis,
+                    maxLines: 1,
+                  ),
                 ),
                 onDeleted: () => setState(() => _pending.removeAt(i)),
               ),
@@ -919,8 +989,11 @@ class _EmptyChat extends StatelessWidget {
     ('Add a task', 'Create a task: '),
     ('Remind me...', 'Remind me tomorrow at 8 AM to '),
     ("Today's schedule", 'Show me my schedule for today'),
-    ('Overdue tasks', 'Create a screen where I can see all overdue tasks, '
-        'then open it'),
+    (
+      'Overdue tasks',
+      'Create a screen where I can see all overdue tasks, '
+          'then open it',
+    ),
   ];
 
   static String _greeting() {
@@ -947,8 +1020,9 @@ class _EmptyChat extends StatelessWidget {
               'I can create tasks and reminders, show your schedule,\n'
               'digest your email, and build screens for you.',
               textAlign: TextAlign.center,
-              style: theme.textTheme.bodyMedium
-                  ?.copyWith(color: ExaColors.textSecondary),
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: ExaColors.textSecondary,
+              ),
             ),
             const SizedBox(height: 28),
             Wrap(
@@ -957,9 +1031,7 @@ class _EmptyChat extends StatelessWidget {
               alignment: WrapAlignment.center,
               children: [
                 for (final (label, prompt) in _quickActions)
-                  _QuickChip(
-                      label: label,
-                      onTap: () => onQuickAction(prompt)),
+                  _QuickChip(label: label, onTap: () => onQuickAction(prompt)),
               ],
             ),
           ],
@@ -984,17 +1056,17 @@ class _QuickChip extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(ExaRadii.field),
         child: Container(
-          padding:
-              const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(ExaRadii.field),
             border: Border.all(color: ExaColors.outline),
           ),
-          child: Text(label,
-              style: Theme.of(context)
-                  .textTheme
-                  .labelLarge
-                  ?.copyWith(color: ExaColors.textPrimary)),
+          child: Text(
+            label,
+            style: Theme.of(
+              context,
+            ).textTheme.labelLarge?.copyWith(color: ExaColors.textPrimary),
+          ),
         ),
       ),
     );
@@ -1038,10 +1110,10 @@ class _MessageBubble extends StatelessWidget {
     final bubble = Container(
       padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
       constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.78),
+        maxWidth: MediaQuery.of(context).size.width * 0.78,
+      ),
       decoration: BoxDecoration(
-        color:
-            isUser ? ExaColors.accentContainer : ExaColors.surfaceHigh,
+        color: isUser ? ExaColors.accentContainer : ExaColors.surfaceHigh,
         borderRadius: BorderRadius.only(
           topLeft: const Radius.circular(18),
           topRight: const Radius.circular(18),
@@ -1049,11 +1121,10 @@ class _MessageBubble extends StatelessWidget {
           bottomRight: Radius.circular(isUser ? 4 : 18),
         ),
         border: isScheduled
-            ? Border.all(
-                color: ExaColors.accent.withValues(alpha: 0.45))
+            ? Border.all(color: ExaColors.accent.withValues(alpha: 0.45))
             : isUser
-                ? null
-                : Border.all(color: ExaColors.outline),
+            ? null
+            : Border.all(color: ExaColors.outline),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1062,12 +1133,14 @@ class _MessageBubble extends StatelessWidget {
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Icon(Icons.schedule,
-                    size: 13, color: ExaColors.spark),
+                const Icon(Icons.schedule, size: 13, color: ExaColors.spark),
                 const SizedBox(width: 5),
-                Text(jobTitle ?? 'Scheduled',
-                    style: theme.textTheme.labelSmall
-                        ?.copyWith(color: ExaColors.spark)),
+                Text(
+                  jobTitle ?? 'Scheduled',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: ExaColors.spark,
+                  ),
+                ),
               ],
             ),
             const SizedBox(height: 6),
@@ -1079,19 +1152,24 @@ class _MessageBubble extends StatelessWidget {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(Icons.attach_file,
-                        size: 14,
-                        color: isUser
-                            ? ExaColors.onAccentContainer
-                            : ExaColors.textSecondary),
+                    Icon(
+                      Icons.attach_file,
+                      size: 14,
+                      color: isUser
+                          ? ExaColors.onAccentContainer
+                          : ExaColors.textSecondary,
+                    ),
                     const SizedBox(width: 4),
                     Flexible(
-                      child: Text(name,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.labelSmall?.copyWith(
-                              color: isUser
-                                  ? ExaColors.onAccentContainer
-                                  : ExaColors.textSecondary)),
+                      child: Text(
+                        name,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: isUser
+                              ? ExaColors.onAccentContainer
+                              : ExaColors.textSecondary,
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -1099,13 +1177,15 @@ class _MessageBubble extends StatelessWidget {
             if (message.content.isNotEmpty) const SizedBox(height: 4),
           ],
           if (message.content.isNotEmpty)
-            Text(message.content,
-                style: theme.textTheme.bodyMedium?.copyWith(
+            Text(
+              message.content,
+              style: theme.textTheme.bodyMedium?.copyWith(
                 color: isUser
                     ? ExaColors.onAccentContainer
                     : ExaColors.textPrimary,
                 height: 1.35,
-              )),
+              ),
+            ),
           if (toolsUsed.isNotEmpty) ...[
             const SizedBox(height: 8),
             Wrap(
@@ -1133,40 +1213,42 @@ class _MessageBubble extends StatelessWidget {
           if (showTimestamp) ...[
             const SizedBox(height: 6),
             Align(
-              alignment:
-                  isUser ? Alignment.centerRight : Alignment.centerLeft,
+              alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
               child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  chatTimestamp(message.createdAt),
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    fontSize: 10.5,
-                    color: (isUser
-                            ? ExaColors.onAccentContainer
-                            : ExaColors.textSecondary)
-                        .withValues(alpha: 0.75),
-                  ),
-                ),
-                if (!isUser &&
-                    onSpeak != null &&
-                    message.content.trim().isNotEmpty) ...[
-                  const SizedBox(width: 6),
-                  InkWell(
-                    borderRadius: BorderRadius.circular(12),
-                    onTap: () => onSpeak!(message.content),
-                    child: Padding(
-                      padding: const EdgeInsets.all(4),
-                      child: Icon(
-                        Icons.volume_up_outlined,
-                        size: 16,
-                        color: ExaColors.textSecondary.withValues(alpha: 0.85),
-                        semanticLabel: 'Read aloud',
-                      ),
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    chatTimestamp(message.createdAt),
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontSize: 10.5,
+                      color:
+                          (isUser
+                                  ? ExaColors.onAccentContainer
+                                  : ExaColors.textSecondary)
+                              .withValues(alpha: 0.75),
                     ),
                   ),
+                  if (!isUser &&
+                      onSpeak != null &&
+                      message.content.trim().isNotEmpty) ...[
+                    const SizedBox(width: 6),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: () => onSpeak!(message.content),
+                      child: Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: Icon(
+                          Icons.volume_up_outlined,
+                          size: 16,
+                          color: ExaColors.textSecondary.withValues(
+                            alpha: 0.85,
+                          ),
+                          semanticLabel: 'Read aloud',
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
-              ],
               ),
             ),
           ],
@@ -1178,8 +1260,9 @@ class _MessageBubble extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 5),
         child: Row(
-          mainAxisAlignment:
-              isUser ? MainAxisAlignment.end : MainAxisAlignment.start,
+          mainAxisAlignment: isUser
+              ? MainAxisAlignment.end
+              : MainAxisAlignment.start,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             if (!isUser) ...[
@@ -1190,7 +1273,8 @@ class _MessageBubble extends StatelessWidget {
               const SizedBox(width: 8),
             ],
             Flexible(
-                child: CopyOnTap(text: message.content, child: bubble)),
+              child: CopyOnTap(text: message.content, child: bubble),
+            ),
           ],
         ),
       ),
@@ -1253,19 +1337,20 @@ class _ActionChip extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-                color: ExaColors.accent.withValues(alpha: 0.4)),
+            border: Border.all(color: ExaColors.accent.withValues(alpha: 0.4)),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.arrow_outward,
-                  size: 13, color: ExaColors.spark),
+              const Icon(Icons.arrow_outward, size: 13, color: ExaColors.spark),
               const SizedBox(width: 5),
-              Text(label,
-                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                      color: ExaColors.textPrimary,
-                      fontWeight: FontWeight.w600)),
+              Text(
+                label,
+                style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                  color: ExaColors.textPrimary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
             ],
           ),
         ),
@@ -1286,8 +1371,7 @@ class _ToolPill extends StatelessWidget {
       decoration: BoxDecoration(
         color: ExaColors.accent.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(
-            color: ExaColors.accent.withValues(alpha: 0.35)),
+        border: Border.all(color: ExaColors.accent.withValues(alpha: 0.35)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1297,11 +1381,12 @@ class _ToolPill extends StatelessWidget {
           // "Checked chats", not "sync_messages": the pill is read by the
           // same person the message is for. Raw names stay on the Tool
           // activity screen, which is where debugging happens.
-          Text(ToolLabels.pill(tool),
-              style: Theme.of(context)
-                  .textTheme
-                  .labelSmall
-                  ?.copyWith(color: ExaColors.spark)),
+          Text(
+            ToolLabels.pill(tool),
+            style: Theme.of(
+              context,
+            ).textTheme.labelSmall?.copyWith(color: ExaColors.spark),
+          ),
         ],
       ),
     );

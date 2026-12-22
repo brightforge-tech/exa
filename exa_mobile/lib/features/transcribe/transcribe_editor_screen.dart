@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../../shared/providers.dart';
 import '../../shared/theme/exa_theme.dart';
@@ -28,8 +31,8 @@ class TranscribeEditorScreen extends ConsumerStatefulWidget {
       _TranscribeEditorScreenState();
 }
 
-class _TranscribeEditorScreenState
-    extends ConsumerState<TranscribeEditorScreen> {
+class _TranscribeEditorScreenState extends ConsumerState<TranscribeEditorScreen>
+    with WidgetsBindingObserver {
   final _docController = TextEditingController();
   final _titleController = TextEditingController();
 
@@ -49,6 +52,7 @@ class _TranscribeEditorScreenState
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _transcriptId = widget.transcriptId;
     if (_transcriptId != null) {
       _loading = true;
@@ -75,9 +79,31 @@ class _TranscribeEditorScreenState
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _docController.dispose();
     _titleController.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.paused &&
+        state != AppLifecycleState.hidden) {
+      return;
+    }
+    if (ref.read(dictationControllerProvider).listening) {
+      // Release the microphone and fold the trailing words into the field.
+      unawaited(ref.read(dictationControllerProvider.notifier).stop());
+    }
+  }
+
+  void _mirrorDictation(DictationState state) {
+    final text = state.fullText;
+    if (_docController.text == text) return;
+    _docController.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
   }
 
   Future<void> _toggleMic() async {
@@ -86,6 +112,12 @@ class _TranscribeEditorScreenState
     if (listening) {
       await controller.stop();
     } else {
+      final granted = await Permission.microphone.request().isGranted;
+      if (!mounted) return;
+      if (!granted) {
+        _snack('Allow microphone access to record.');
+        return;
+      }
       // Adopt whatever is currently in the field (including manual edits) so
       // new speech appends after it.
       controller.setCommitted(_docController.text.trim());
@@ -108,6 +140,8 @@ class _TranscribeEditorScreenState
     // Fold any in-progress dictation into the text before persisting.
     if (ref.read(dictationControllerProvider).listening) {
       await ref.read(dictationControllerProvider.notifier).stop();
+      if (!mounted) return;
+      _mirrorDictation(ref.read(dictationControllerProvider));
     }
     final content = _docController.text.trim();
     if (content.isEmpty) {
@@ -120,11 +154,18 @@ class _TranscribeEditorScreenState
       final title = _deriveTitle();
       if (_transcriptId == null) {
         final created = await repo.create(
-            title: title, content: content, summary: _summary);
+          title: title,
+          content: content,
+          summary: _summary,
+        );
         _transcriptId = created.id;
       } else {
-        await repo.update(_transcriptId!,
-            title: title, content: content, summary: _summary);
+        await repo.update(
+          _transcriptId!,
+          title: title,
+          content: content,
+          summary: _summary,
+        );
       }
       ref.invalidate(transcriptsProvider);
       if (mounted) {
@@ -143,6 +184,8 @@ class _TranscribeEditorScreenState
   Future<String?> _textForAnalysis(String action) async {
     if (ref.read(dictationControllerProvider).listening) {
       await ref.read(dictationControllerProvider.notifier).stop();
+      if (!mounted) return null;
+      _mirrorDictation(ref.read(dictationControllerProvider));
     }
     final text = _docController.text.trim();
     if (text.isEmpty) {
@@ -166,26 +209,31 @@ class _TranscribeEditorScreenState
       final apiKey = session.apiKey;
       final model = session.model;
       final response = await ModelCalls.run(
-          ModelCall.transcriptSummary,
-          () => client.createMessage(
-        apiKey: apiKey,
-        model: model,
-        system: 'You summarize a transcript into clear, concise notes. Plain '
-            'text only, no markdown headings. Start with a one-line gist, then '
-            '3-6 bullet key points, then any action items. Be faithful to the '
-            'transcript and do not invent details.',
-        messages: [
-          {
-            'role': 'user',
-            'content': 'Transcript:\n\n$text\n\nSummarize it.',
-          },
-        ],
-        maxTokens: 1024,
-      ));
+        ModelCall.transcriptSummary,
+        () => client.createMessage(
+          apiKey: apiKey,
+          model: model,
+          system:
+              'You summarize a transcript into clear, concise notes. Plain '
+              'text only, no markdown headings. Start with a one-line gist, then '
+              '3-6 bullet key points, then any action items. Be faithful to the '
+              'transcript and do not invent details.',
+          messages: [
+            {
+              'role': 'user',
+              'content': 'Transcript:\n\n$text\n\nSummarize it.',
+            },
+          ],
+          maxTokens: 1024,
+        ),
+      );
       final summary = response.text.trim();
       if (mounted) {
-        setState(() =>
-            _summary = summary.isEmpty ? '(The model returned nothing.)' : summary);
+        setState(
+          () => _summary = summary.isEmpty
+              ? '(The model returned nothing.)'
+              : summary,
+        );
       }
     } catch (e) {
       _snack('Could not summarize: $e');
@@ -213,8 +261,10 @@ class _TranscribeEditorScreenState
       );
       if (!mounted) return;
       if (found == null) {
-        _snack('Could not read the model\'s reply. Try again, or switch '
-            'provider in Settings.');
+        _snack(
+          'Could not read the model\'s reply. Try again, or switch '
+          'provider in Settings.',
+        );
         return;
       }
       if (found.isEmpty) {
@@ -251,9 +301,11 @@ class _TranscribeEditorScreenState
     }
     ref.invalidate(tasksProvider);
     ref.invalidate(todayDashboardProvider);
-    _snack(approved.length == 1
-        ? 'Task created.'
-        : '${approved.length} tasks created.');
+    _snack(
+      approved.length == 1
+          ? 'Task created.'
+          : '${approved.length} tasks created.',
+    );
   }
 
   void _insertSummary() {
@@ -264,39 +316,35 @@ class _TranscribeEditorScreenState
         ? summary
         : '$existing\n\n--- Summary ---\n$summary';
     _docController.text = combined;
-    _docController.selection =
-        TextSelection.collapsed(offset: combined.length);
+    _docController.selection = TextSelection.collapsed(offset: combined.length);
     ref.read(dictationControllerProvider.notifier).setCommitted(combined);
     _snack('Summary inserted into the document.');
   }
 
   void _snack(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
   @override
   Widget build(BuildContext context) {
-    // Mirror live dictation into the editable field, but only while listening
-    // so manual edits made after stopping are never clobbered.
+    // Mirror live dictation into the editable field, including the final
+    // flush when recording stops. Manual edits made after stopping are never
+    // clobbered because neither the previous nor next state is listening.
     ref.listen<DictationState>(dictationControllerProvider, (prev, next) {
-      if (next.listening) {
-        final text = next.fullText;
-        if (_docController.text != text) {
-          _docController.value = TextEditingValue(
-            text: text,
-            selection: TextSelection.collapsed(offset: text.length),
-          );
-        }
+      if (next.listening || (prev?.listening ?? false)) {
+        _mirrorDictation(next);
       }
       if (next.error != null && prev?.error != next.error) {
         _snack(next.error!);
       }
     });
 
-    final listening =
-        ref.watch(dictationControllerProvider.select((s) => s.listening));
+    final listening = ref.watch(
+      dictationControllerProvider.select((s) => s.listening),
+    );
 
     return Scaffold(
       appBar: AppBar(
@@ -357,21 +405,22 @@ class _TranscribeEditorScreenState
                         keyboardType: TextInputType.multiline,
                         textCapitalization: TextCapitalization.sentences,
                         decoration: InputDecoration(
-                          hintText: 'Press Record and start speaking, or '
+                          hintText:
+                              'Press Record and start speaking, or '
                               'type here…',
                           filled: true,
                           fillColor: ExaColors.surfaceHigh,
                           border: OutlineInputBorder(
-                            borderRadius:
-                                BorderRadius.circular(ExaRadii.field),
-                            borderSide:
-                                const BorderSide(color: ExaColors.outline),
+                            borderRadius: BorderRadius.circular(ExaRadii.field),
+                            borderSide: const BorderSide(
+                              color: ExaColors.outline,
+                            ),
                           ),
                           enabledBorder: OutlineInputBorder(
-                            borderRadius:
-                                BorderRadius.circular(ExaRadii.field),
-                            borderSide:
-                                const BorderSide(color: ExaColors.outline),
+                            borderRadius: BorderRadius.circular(ExaRadii.field),
+                            borderSide: const BorderSide(
+                              color: ExaColors.outline,
+                            ),
                           ),
                           contentPadding: const EdgeInsets.all(14),
                         ),
@@ -402,12 +451,19 @@ class _TranscribeEditorScreenState
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.fiber_manual_record,
-                  size: 12, color: ExaColors.error),
+              const Icon(
+                Icons.fiber_manual_record,
+                size: 12,
+                color: ExaColors.error,
+              ),
               const SizedBox(width: 6),
-              Text('Listening…',
-                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                      color: ExaColors.error, fontWeight: FontWeight.w600)),
+              Text(
+                'Listening…',
+                style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                  color: ExaColors.error,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
             ],
           ),
         ),
@@ -459,7 +515,8 @@ class _TranscribeEditorScreenState
               color: ExaColors.surfaceHigh,
               borderRadius: BorderRadius.circular(ExaRadii.card),
               border: Border.all(
-                  color: ExaColors.accent.withValues(alpha: 0.35)),
+                color: ExaColors.accent.withValues(alpha: 0.35),
+              ),
             ),
             padding: const EdgeInsets.all(14),
             child: Column(
@@ -467,21 +524,28 @@ class _TranscribeEditorScreenState
               children: [
                 Row(
                   children: [
-                    const Icon(Icons.auto_awesome,
-                        size: 16, color: ExaColors.spark),
+                    const Icon(
+                      Icons.auto_awesome,
+                      size: 16,
+                      color: ExaColors.spark,
+                    ),
                     const SizedBox(width: 6),
-                    Text('Summary',
-                        style: theme.textTheme.labelLarge
-                            ?.copyWith(color: ExaColors.spark)),
+                    Text(
+                      'Summary',
+                      style: theme.textTheme.labelLarge?.copyWith(
+                        color: ExaColors.spark,
+                      ),
+                    ),
                   ],
                 ),
                 const SizedBox(height: 8),
                 ConstrainedBox(
                   constraints: const BoxConstraints(maxHeight: 200),
                   child: SingleChildScrollView(
-                    child: Text(_summary!,
-                        style: theme.textTheme.bodyMedium
-                            ?.copyWith(height: 1.35)),
+                    child: Text(
+                      _summary!,
+                      style: theme.textTheme.bodyMedium?.copyWith(height: 1.35),
+                    ),
                   ),
                 ),
                 const SizedBox(height: 8),

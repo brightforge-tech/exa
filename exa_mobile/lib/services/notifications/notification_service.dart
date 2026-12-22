@@ -25,7 +25,8 @@ const _completeActionId = 'complete_reminder';
 /// when the app is backgrounded or dead).
 @pragma('vm:entry-point')
 Future<void> notificationActionBackgroundHandler(
-    NotificationResponse response) async {
+  NotificationResponse response,
+) async {
   try {
     await handleReminderAction(response);
   } catch (_) {
@@ -45,7 +46,8 @@ Future<void> handleReminderAction(NotificationResponse response) async {
   final reminders = ReminderRepository(database);
   final reminder = await reminders.getById(reminderId);
   if (reminder == null) return;
-  final notificationId = reminder.notificationId ??
+  final notificationId =
+      reminder.notificationId ??
       ReminderRepository.stableNotificationId(reminder.id);
 
   final plugin = FlutterLocalNotificationsPlugin();
@@ -63,8 +65,7 @@ Future<void> handleReminderAction(NotificationResponse response) async {
         reminder.title,
         reminder.description ?? 'Reminder from Exa',
         tz.TZDateTime.now(tz.local).add(const Duration(minutes: 10)),
-        NotificationDetails(
-            android: NotificationService.reminderChannel()),
+        NotificationDetails(android: NotificationService.reminderChannel()),
         androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
         uiLocalNotificationDateInterpretation:
             UILocalNotificationDateInterpretation.absoluteTime,
@@ -103,8 +104,10 @@ class NotificationService {
 
   /// Whether the user's quiet hours are in force now. Exa does not start
   /// talking out loud inside them.
-  Future<bool> isQuietNow() async => (await _policy())
-      .shouldSuppress(NotificationPolicy.channelContent, DateTime.now());
+  Future<bool> isQuietNow() async => (await _policy()).shouldSuppress(
+    NotificationPolicy.channelContent,
+    DateTime.now(),
+  );
 
   /// Channel that job results and daily summaries are posted on.
   ///
@@ -123,6 +126,11 @@ class NotificationService {
   /// the other way round.
   static const approvalsChannelId = 'exa_approvals';
 
+  /// Channel for saved recording alerts. Native code creates the same id with
+  /// the same display name at default importance; Dart alerts for imported
+  /// voice notes land here too so a notification tap opens `/recordings/:id`.
+  static const recordingsChannelId = 'exa_recordings';
+
   static AndroidNotificationDetails reminderChannel() =>
       const AndroidNotificationDetails(
         'exa_reminders',
@@ -131,10 +139,16 @@ class NotificationService {
         importance: Importance.high,
         priority: Priority.high,
         actions: [
-          AndroidNotificationAction(_snoozeActionId, 'Snooze 10 min',
-              showsUserInterface: false),
-          AndroidNotificationAction(_completeActionId, 'Done',
-              showsUserInterface: false),
+          AndroidNotificationAction(
+            _snoozeActionId,
+            'Snooze 10 min',
+            showsUserInterface: false,
+          ),
+          AndroidNotificationAction(
+            _completeActionId,
+            'Done',
+            showsUserInterface: false,
+          ),
         ],
       );
 
@@ -194,8 +208,10 @@ class NotificationService {
     );
 
     try {
-      final android = _plugin.resolvePlatformSpecificImplementation<
-          AndroidFlutterLocalNotificationsPlugin>();
+      final android = _plugin
+          .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin
+          >();
       for (final retired in _retiredChannelIds) {
         await android?.deleteNotificationChannel(retired);
       }
@@ -206,7 +222,8 @@ class NotificationService {
     if (requestPermissions) {
       await _plugin
           .resolvePlatformSpecificImplementation<
-              AndroidFlutterLocalNotificationsPlugin>()
+            AndroidFlutterLocalNotificationsPlugin
+          >()
           ?.requestNotificationsPermission();
     }
 
@@ -228,9 +245,10 @@ class NotificationService {
     return 'Etc/GMT${hours < 0 ? '+' : '-'}${hours.abs()}';
   }
 
-  AndroidFlutterLocalNotificationsPlugin? get _android =>
-      _plugin.resolvePlatformSpecificImplementation<
-          AndroidFlutterLocalNotificationsPlugin>();
+  AndroidFlutterLocalNotificationsPlugin? get _android => _plugin
+      .resolvePlatformSpecificImplementation<
+        AndroidFlutterLocalNotificationsPlugin
+      >();
 
   /// Whether the OS currently allows exact alarms (Android 13+ gate).
   Future<bool> canScheduleExact() async =>
@@ -276,6 +294,18 @@ class NotificationService {
         (await _policy()).shouldSuppress(channel, DateTime.now())) {
       return;
     }
+    final channelTitle = switch (channelId) {
+      approvalsChannelId => 'Actions for review',
+      recordingsChannelId => 'Recordings',
+      _ => 'Daily summaries',
+    };
+    final channelDescription = switch (channelId) {
+      approvalsChannelId =>
+        'Things Exa wants to do and is waiting for your approval',
+      recordingsChannelId =>
+        'Recorded conversations, calls and voice notes waiting for you',
+      _ => 'Job results and daily summaries from Exa',
+    };
     await _plugin.show(
       id,
       title,
@@ -283,12 +313,8 @@ class NotificationService {
       NotificationDetails(
         android: AndroidNotificationDetails(
           channelId,
-          channelId == approvalsChannelId
-              ? 'Actions for review'
-              : 'Daily summaries',
-          channelDescription: channelId == approvalsChannelId
-              ? 'Things Exa wants to do and is waiting for your approval'
-              : 'Job results and daily summaries from Exa',
+          channelTitle,
+          channelDescription: channelDescription,
           importance: Importance.defaultImportance,
           priority: Priority.defaultPriority,
           // Long summaries stay readable when the notification is expanded.
@@ -301,7 +327,8 @@ class NotificationService {
 
   Future<void> scheduleReminder(Reminder reminder) async {
     if (!_initialized) return;
-    final id = reminder.notificationId ??
+    final id =
+        reminder.notificationId ??
         ReminderRepository.stableNotificationId(reminder.id);
 
     var scheduled = nextOccurrence(reminder);
@@ -313,8 +340,8 @@ class NotificationService {
     final policy = await _policy();
     if (policy.includeTimedAlerts && reminder.recurrenceRule == null) {
       final shifted = policy.nextAudibleTime(
-          DateTime.fromMillisecondsSinceEpoch(
-              scheduled.millisecondsSinceEpoch));
+        DateTime.fromMillisecondsSinceEpoch(scheduled.millisecondsSinceEpoch),
+      );
       scheduled = tz.TZDateTime.from(shifted, tz.local);
     }
 
@@ -343,7 +370,8 @@ class NotificationService {
 
   Future<void> cancelReminder(Reminder reminder) async {
     if (!_initialized) return;
-    final id = reminder.notificationId ??
+    final id =
+        reminder.notificationId ??
         ReminderRepository.stableNotificationId(reminder.id);
     await _plugin.cancel(id);
   }
@@ -386,21 +414,22 @@ class NotificationService {
     final policy = await _policy();
     if (policy.includeTimedAlerts && policy.isQuiet(fireAt)) {
       final shifted = tz.TZDateTime.from(
-          policy.nextAudibleTime(
-              DateTime.fromMillisecondsSinceEpoch(
-                  fireAt.millisecondsSinceEpoch)),
-          tz.local);
+        policy.nextAudibleTime(
+          DateTime.fromMillisecondsSinceEpoch(fireAt.millisecondsSinceEpoch),
+        ),
+        tz.local,
+      );
       if (shifted.isBefore(start)) fireAt = shifted;
     }
 
-    final time = '${event.startAt.hour.toString().padLeft(2, '0')}:'
+    final time =
+        '${event.startAt.hour.toString().padLeft(2, '0')}:'
         '${event.startAt.minute.toString().padLeft(2, '0')}';
     final body = [
       event.leadTimeMinutes > 0 && fireAt == leadFire
           ? 'In ${event.leadTimeMinutes} min · starts at $time'
           : 'Starts at $time',
-      if (event.location != null && event.location!.isNotEmpty)
-        event.location!,
+      if (event.location != null && event.location!.isNotEmpty) event.location!,
     ].join(' · ');
 
     final exact = await canScheduleExact();
@@ -465,8 +494,13 @@ class NotificationService {
         var next = scheduled;
         while (!next.isAfter(now)) {
           month++;
-          next = _monthlyAt(reminder.remindAt.year, month, dom,
-              reminder.remindAt.hour, reminder.remindAt.minute);
+          next = _monthlyAt(
+            reminder.remindAt.year,
+            month,
+            dom,
+            reminder.remindAt.hour,
+            reminder.remindAt.minute,
+          );
         }
         return next;
       default:
@@ -479,7 +513,12 @@ class NotificationService {
   /// the last day of shorter months). Built as a device-local DateTime first
   /// so the instant is correct even when tz.local is mislabeled.
   static tz.TZDateTime _monthlyAt(
-      int year, int month, int desiredDom, int hour, int minute) {
+    int year,
+    int month,
+    int desiredDom,
+    int hour,
+    int minute,
+  ) {
     final y = year + (month - 1) ~/ 12;
     final m = (month - 1) % 12 + 1;
     final lastDom = DateTime(m == 12 ? y + 1 : y, m == 12 ? 1 : m + 1, 0).day;

@@ -5,10 +5,12 @@ import '../../data/models/inbound_message.dart';
 import '../../data/repositories/inbound_media_repository.dart';
 import '../../data/repositories/inbound_message_repository.dart';
 import '../../data/repositories/settings_repository.dart';
+import '../phone/phone_bridge.dart';
 import '../transcription/audio_transcriber.dart';
 import 'chat_export_importer.dart';
 import 'message_channels.dart';
 import 'message_spool_reader.dart';
+import 'voice_note_collector.dart';
 
 /// The outcome of draining captured chat messages.
 ///
@@ -156,6 +158,7 @@ class MessageIngestService {
     MessageSpoolReader? spool,
     this.importer = const ChatExportImporter(),
     this.audioTranscriber,
+    this.phone = const PhoneBridge(),
   }) : spool = spool ?? MessageSpoolReader(settings: settings) {
     // The message repository must be able to take media rows with the
     // messages it prunes and deletes; when both were handed one, they must
@@ -183,6 +186,9 @@ class MessageIngestService {
   /// pass then reports itself unavailable in one line and touches nothing,
   /// which is what a phone whose user never set a local AI server should do.
   final AudioTranscriber? audioTranscriber;
+
+  /// Reaches WhatsApp's voice-note folder (see [VoiceNoteCollector]).
+  final PhoneBridge phone;
 
   /// The media repository, preferring the one already wired into [messages]
   /// so there is exactly one object deciding when a sidecar file dies.
@@ -437,9 +443,9 @@ class MessageIngestService {
     final transcriber = audioTranscriber;
     if (transcriber == null || !await transcriber.isConfigured) {
       return TranscriptPassSummary.blocked(
-        'Voice-note transcription is unavailable: no local AI server is '
-        'configured. Set its address in Settings > AI provider to turn voice '
-        'notes into text.',
+        'Voice-note transcription is unavailable: this phone has no speech '
+        'model and no local AI server is configured. Set its address in '
+        'Settings > AI provider to turn voice notes into text.',
       );
     }
     final mediaRepository = this.mediaRepository;
@@ -459,6 +465,14 @@ class MessageIngestService {
         'not be found, so no audio could be checked.',
       );
     }
+
+    // WhatsApp hands over no audio; its folder does, when the user allowed it.
+    await VoiceNoteCollector(
+      messages: messages,
+      media: mediaRepository,
+      settings: settings,
+      phone: phone,
+    ).collect(mediaDir: mediaDir);
 
     // Asked for a little past the item budget on purpose: rows the sidecar
     // check rejects are not questions, and one corrupt name must not cost the

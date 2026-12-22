@@ -6,6 +6,7 @@ import '../../data/models/agent_datetime_label.dart';
 import '../../data/models/task_item.dart';
 import '../../data/repositories/settings_repository.dart';
 import '../../services/ai_client/ai_client.dart';
+import '../../services/ai_client/deepseek_client.dart';
 import '../../services/ai_client/local_endpoint_client.dart';
 import '../../shared/providers.dart';
 import '../../services/ai_client/model_calls.dart';
@@ -57,8 +58,7 @@ class ExtractedTask {
       // answers with a sentence gets trimmed rather than dropped.
       title: title.length > 120 ? '${title.substring(0, 119)}…' : title,
       details: _text(value['details']),
-      priority:
-          TaskItem.priorities.contains(priority) ? priority! : 'Normal',
+      priority: TaskItem.priorities.contains(priority) ? priority! : 'Normal',
       dueAt: due == null ? null : DateTime.tryParse(due),
       quote: _text(value['quote']),
     );
@@ -81,7 +81,8 @@ Rules:
 - Only include something a person committed to doing, was asked to do, or
   agreed had to happen. Opinions, background, decisions already carried out and
   general discussion are NOT tasks.
-- "title" is a short imperative instruction, at most 80 characters.
+- "title" is a short imperative instruction, at most 80 characters, written as
+  a to-do: "Call the electrician", never "Remind the speaker to call...".
 - "quote" is copied verbatim from the transcript - the words that show the task
   is real. Never invent or paraphrase a quote.
 - "details" is optional context (who owns it, what it depends on). Omit it
@@ -111,22 +112,24 @@ Future<List<ExtractedTask>?> extractTasksFromTranscript({
 }) async {
   final today = now ?? DateTime.now();
   final response = await ModelCalls.run(
-      ModelCall.transcriptTasks,
-      () => client.createMessage(
-    apiKey: apiKey,
-    model: model,
-    system: _extractionSystemPrompt,
-    messages: [
-      {
-        'role': 'user',
-        'content': 'Today is ${agentDateLabel(today)}.\n'
-            'Dates you may need:\n${upcomingWeekdayMap(today)}\n\n'
-            'Transcript:\n\n$transcript\n\n'
-            'Extract the action items as JSON.',
-      },
-    ],
-    maxTokens: 2048,
-  ));
+    ModelCall.transcriptTasks,
+    () => client.createMessage(
+      apiKey: apiKey,
+      model: model,
+      system: _extractionSystemPrompt,
+      messages: [
+        {
+          'role': 'user',
+          'content':
+              'Today is ${agentDateLabel(today)}.\n'
+              'Dates you may need:\n${upcomingWeekdayMap(today)}\n\n'
+              'Transcript:\n\n$transcript\n\n'
+              'Extract the action items as JSON.',
+        },
+      ],
+      maxTokens: 2048,
+    ),
+  );
   return parseExtractedTasks(response.text);
 }
 
@@ -173,21 +176,48 @@ typedef AiSession = ({
 /// Resolves whichever backend the user has configured (Anthropic, DeepSeek, a
 /// local OpenAI-compatible server, or the on-device model) for a one-shot
 /// request.
-Future<AiSession> openAiSession(WidgetRef ref) async {
-  final settings = ref.read(settingsRepositoryProvider);
+Future<AiSession> openAiSession(WidgetRef ref) {
+  return _resolveAiSession(
+    settings: ref.read(settingsRepositoryProvider),
+    claude: () => ref.read(claudeClientProvider),
+    deepSeek: () => ref.read(deepSeekClientProvider),
+    onDevice: () => ref.read(onDeviceClientProvider),
+  );
+}
+
+/// The same resolution for providers and background work that run outside a
+/// widget build context.
+Future<AiSession> openAiSessionFromProvider(Ref ref) {
+  return _resolveAiSession(
+    settings: ref.read(settingsRepositoryProvider),
+    claude: () => ref.read(claudeClientProvider),
+    deepSeek: () => ref.read(deepSeekClientProvider),
+    onDevice: () => ref.read(onDeviceClientProvider),
+  );
+}
+
+typedef _AiClientReader = AiClient Function();
+
+Future<AiSession> _resolveAiSession({
+  required SettingsRepository settings,
+  required _AiClientReader claude,
+  required DeepSeekClient Function() deepSeek,
+  required _AiClientReader onDevice,
+}) async {
   final provider = await settings.getAiProvider();
 
   if (provider == SettingsRepository.providerDeepSeek) {
     final apiKey = await settings.getDeepSeekApiKey();
     if (apiKey == null || apiKey.isEmpty) {
       throw const AiException(
-          'No DeepSeek API key set. Add one in Settings > AI provider.');
+        'No DeepSeek API key set. Add one in Settings > AI provider.',
+      );
     }
-    final deepSeek = ref.read(deepSeekClientProvider)
+    final client = deepSeek()
       ..baseUrl = await settings.getDeepSeekBaseUrl()
       ..apiKey = apiKey;
     return (
-      client: deepSeek,
+      client: client,
       model: await settings.getDeepSeekModel(),
       apiKey: apiKey,
       owned: null,
@@ -206,20 +236,16 @@ Future<AiSession> openAiSession(WidgetRef ref) async {
     );
   }
   if (provider == SettingsRepository.providerOnDevice) {
-    return (
-      client: ref.read(onDeviceClientProvider),
-      model: '',
-      apiKey: null,
-      owned: null,
-    );
+    return (client: onDevice(), model: '', apiKey: null, owned: null);
   }
   final apiKey = await settings.getApiKey();
   if (apiKey == null || apiKey.isEmpty) {
     throw const AiException(
-        'No API key set. Add one in Settings > AI provider.');
+      'No API key set. Add one in Settings > AI provider.',
+    );
   }
   return (
-    client: ref.read(claudeClientProvider),
+    client: claude(),
     model: await settings.getModel(),
     apiKey: apiKey,
     owned: null,

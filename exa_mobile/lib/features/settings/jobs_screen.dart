@@ -11,6 +11,7 @@ import '../../agent/skills/workflow_skill_repository.dart';
 import '../../agent/tools/workflow_tools.dart';
 import '../../data/models/scheduled_job.dart';
 import '../../shared/providers.dart';
+import '../../services/background_jobs/report_modes.dart';
 import '../../shared/theme/exa_theme.dart';
 
 final jobsProvider = FutureProvider.autoDispose<List<ScheduledJob>>(
@@ -140,6 +141,8 @@ class JobsScreen extends ConsumerWidget {
     String missedRunPolicy = existing?.missedRunPolicy ?? 'run_once_now';
     bool muteNotifications = existing?.muteNotifications ?? false;
     String? onlyIf = existing?.onlyIf;
+    String? report =
+        (existing?.reportChosenByUser ?? false) ? existing!.reportMode : null;
     const weekdayNames = [
       'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday',
       'Saturday', 'Sunday',
@@ -326,6 +329,35 @@ class JobsScreen extends ConsumerWidget {
                       }
                     },
                   ),
+                if (jobType == 'agent_task' || jobType == 'workflow') ...[
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    initialValue: report ?? '',
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                        labelText: 'Tell me the result',
+                        border: OutlineInputBorder()),
+                    items: [
+                      DropdownMenuItem(
+                          value: '',
+                          child: Text(switch (existing?.reportMode) {
+                            ScheduledJob.reportAlways when report == null =>
+                              'Let Exa decide (now: every time)',
+                            ScheduledJob.reportWhenFound when report == null =>
+                              'Let Exa decide (now: only finds)',
+                            _ => 'Let Exa decide',
+                          }, overflow: TextOverflow.ellipsis)),
+                      const DropdownMenuItem(
+                          value: ScheduledJob.reportAlways,
+                          child: Text('Every time')),
+                      const DropdownMenuItem(
+                          value: ScheduledJob.reportWhenFound,
+                          child: Text("Only when something's found")),
+                    ],
+                    onChanged: (value) => setSheetState(() => report =
+                        (value == null || value.isEmpty) ? null : value),
+                  ),
+                ],
                 if (jobType == 'agent_task') ...[
                   const SizedBox(height: 8),
                   DropdownButtonFormField<String>(
@@ -490,10 +522,24 @@ class JobsScreen extends ConsumerWidget {
                       },
                       if (jobType == 'agent_task' && onlyIf != null)
                         'only_if': onlyIf,
+                      if (jobType == 'agent_task' || jobType == 'workflow')
+                        if (report != null)
+                          ...ScheduledJob.reportRule(report!, byUser: true)
+                        // Exa's own answer holds until the task changes.
+                        else if (existing?.reportMode != null &&
+                            !existing!.reportChosenByUser &&
+                            existing.jobType == jobType &&
+                            existing.description == description)
+                          ...ScheduledJob.reportRule(existing.reportMode!,
+                              byUser: false),
                     };
                     final repository = ref.read(jobRepositoryProvider);
+                    final container =
+                        ProviderScope.containerOf(context, listen: false);
+                    final router = ref.read(agentOrchestratorProvider).fastRouter;
+                    final ScheduledJob? saved;
                     if (isEdit) {
-                      await repository.update(
+                      saved = await repository.update(
                         existing.id,
                         name: name,
                         jobType: jobType,
@@ -506,7 +552,7 @@ class JobsScreen extends ConsumerWidget {
                         muteNotifications: muteNotifications,
                       );
                     } else {
-                      await repository.create(
+                      saved = await repository.create(
                         name: name,
                         jobType: jobType,
                         description:
@@ -519,9 +565,18 @@ class JobsScreen extends ConsumerWidget {
                         createdBy: 'user',
                       );
                     }
-                    ref.invalidate(jobsProvider);
+                    container.invalidate(jobsProvider);
                     if (sheetContext.mounted) {
                       Navigator.of(sheetContext).pop();
+                    }
+                    // Decided now so the task shows it straight away. If the
+                    // model is out of reach, the next run decides.
+                    if (saved != null &&
+                        saved.jobType == 'agent_task' &&
+                        saved.reportMode == null) {
+                      final mode = await ReportModes.settle(saved,
+                          router: router, jobs: repository);
+                      if (mode != null) container.invalidate(jobsProvider);
                     }
                   },
                   child: Text(isEdit ? 'Save job' : 'Create job'),
@@ -745,6 +800,12 @@ class _JobTile extends ConsumerWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (ReportModes.applies(job))
+                _policyLine(
+                  context,
+                  Icons.campaign_outlined,
+                  ScheduledJob.describeReport(job.reportMode),
+                ),
               if (ScheduledJob.describeOnlyIf(job.onlyIf) != null)
                 _policyLine(
                   context,

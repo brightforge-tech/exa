@@ -15,10 +15,10 @@ start off. Save changes and start a new conversation.
   negative instruction. “Just now” stays as spoken. If a segment ends in
   an unfinished phrase like “remind meh to call”, Exa waits up to 2.5 seconds
   for the rest instead of using the short final pause.
-- **Trinidad and Tobago place names** uses the existing Kroko recognizer
+- **Trinidad and Tobago place names** uses the bundled recognizer
   with [sherpa-onnx hotwords](https://k2-fsa.github.io/sherpa/onnx/hotwords/index.html).
   The [place list](../packages/exa_voice/android/src/main/assets/trinidad-tobago.txt)
-  contains 26 names split into pieces from Kroko's case-sensitive tokens.txt.
+  contains 26 names split into pieces from the model's case-sensitive tokens.txt.
   This switches the native decoder to modified beam search, which can cost
   more CPU. Turn it off if speech lags or unrelated words turn into places.
   It is available only with the bundled recognizer.
@@ -70,7 +70,7 @@ tasks. The phone handles wake detection and speech recognition.
 [VoiceAudio](../packages/exa_voice/android/src/main/kotlin/com/brightforge/exa/voice/VoiceAudio.kt)
 owns the microphone. In standby its audio goes to the keyword spotter. When
 the spotter hears “Hey Exa”, recording continues. The bundled streaming
-recogniser (sherpa-onnx kroko zipformer, ~71 MB in the APK) transcribes from
+recogniser (NVIDIA Nemotron Speech Streaming EN 0.6B, int8, ~660 MB in the APK) transcribes from
 1.5 seconds before the detection. Say “Hey Exa, what's next on my schedule?”
 in one breath. The request is transcribed while the voice screen starts.
 [NativeListening](../lib/services/voice/native_listening.dart) removes the
@@ -85,19 +85,19 @@ headset mode uses the same recogniser. On a build without the model, or
 with `--dart-define=EXA_NATIVE_ASR=false`, Exa hands the microphone to
 Android's recogniser as before.
 
-The model was chosen on 30 synthetic voice commands. Kroko had 0.6% word
-errors and zipformer-en-2023-06-26 had 10.3%, at twice the compute.
+One model gives the live words, decides where a sentence ends and writes the
+final text. It replaced a pair (Kroko live, Parakeet for the final) in
+December 2026. On 16 synthetic voice commands (142 words) it got 1 word wrong
+clean and 3 in noise, against 4 and 5 for the pair, mostly number style. No
+Trinidadian speech has been measured. On a Galaxy S25 with two threads it
+needs about 0.1 s of work per second of speech, loads in 2-3 s and uses about
+0.8 GB. Audio is queued while it loads. It is released a minute after a
+session ends, so standby stays light.
 
-Each sentence gets a second pass. Kroko gives the live words and decides
-where a sentence ends. That sentence's audio is then transcribed again by
-Parakeet TDT 0.6B v2 (English, int8, ~660 MB in the APK), and Parakeet's
-text is the final the app receives. Live words of the next sentence wait
-for it, so segments stay in order. Parakeet loads when a session starts and
-is released a minute after it ends, so standby stays light. Until it has
-loaded, if it fails, or for a sentence over 30 seconds, kroko's text is the
-final. Logcat (`ExaAudio`) records load and per-sentence times, never words.
-Parakeet ignores the Trinidad and Tobago place-name hotwords, which only
-kroko's beam search uses.
+It works in 560 ms steps, and a sentence ends after 1.2 s of quiet: at 0.8 s
+it lost the first word after some mid-sentence pauses. Finals usually have no
+closing full stop. Logcat (`ExaAudio`) records load and per-sentence times,
+never words.
 
 - [VoiceTurn](../lib/services/voice/voice_servers.dart) handles exact greetings,
   thanks and microphone checks locally. Phonon still speaks those replies.
@@ -137,6 +137,47 @@ kroko's beam search uses.
   conversation. Android TTS fallback still plays as media, so the text
   echo guard covers it. To interrupt, say at least two new words of three
   or more letters. Near-misses of Exa's own words do not count.
+
+#### Live transcription in Transcribe
+
+Transcribe records locally with the same bundled recogniser. When native
+ASR is available, the editor opens an isolated practice session (it never
+joins a voice conversation): the model gives
+the live words and then the finished sentence, and the leading wake phrase is not
+stripped because dictation is literal. Finished sentences append to the
+document; the live partial only replaces the sentence still being spoken,
+and the text stays editable between recordings. Personal corrections and
+spoken-request interpretation bypass dictation.
+
+On builds or devices without the native model, live dictation falls back to
+Android's recogniser. A finalized `onPartialResults` segment
+(`final_result=true`) is appended, an empty final never erases the live
+sentence, partials are banked across automatic engine restarts and at
+pauses, and a late final from an ended session is ignored. Stopping,
+saving, summarizing or extracting tasks flushes the trailing partial into
+the document.
+
+#### Recording conversations
+
+Opt-in, off by default. `ConversationRecorder` gets the same 100 ms blocks as
+the wake-word spotter; it never opens a microphone of its own.
+
+- **Start on a voice, not on a noise.** `SpeechDetector` (Silero VAD, 0.6 MB)
+  decides. The first version used loudness: a tap became a 2-second
+  recording, a fan recorded until the size cap, and somebody talking across
+  the room never started it.
+- **End** after 10 s without speech, or carry on in a new file at 4 minutes.
+  A segment with under 1.5 s of speech is deleted. That includes calls, where
+  Android often hands apps silence.
+- **Process at once.** Saving starts `ExaJobService` 15 s later (held back
+  while more is being recorded). Every background pass runs
+  `JobRunner.processRecordings`: import, transcription, then task proposals. It
+  does not depend on a chat-sync job.
+- **One notification**, only when there are tasks to approve. Saving and
+  transcribing are silent.
+
+To see what the recorder decides, lengths and levels only, never words:
+`adb logcat -s ExaRecorder ExaAudio ExaRecordingSpool ExaJobService`.
 
 #### Announcements you can answer
 

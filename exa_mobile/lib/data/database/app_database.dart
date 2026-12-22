@@ -8,7 +8,7 @@ import 'write_coordinator.dart';
 /// app; every agent action that changes state goes through a table here.
 class AppDatabase {
   static const _dbName = 'exa.db';
-  static const _dbVersion = 30;
+  static const _dbVersion = 32;
 
   /// How long a write waits for another isolate's lock before giving up.
   /// The app, the overlay, the WorkManager isolate and the alarm isolates
@@ -51,8 +51,7 @@ class AppDatabase {
     // process) rather than handing out a dead connection.
     if (_db != null && _db!.isOpen) return;
     _db = null;
-    final path =
-        overridePath ?? p.join(await getDatabasesPath(), _dbName);
+    final path = overridePath ?? p.join(await getDatabasesPath(), _dbName);
     _db = await openDatabase(
       path,
       version: _dbVersion,
@@ -77,7 +76,8 @@ class AppDatabase {
         // happy either way, so this only ever fails on a real device.
         try {
           await db.rawQuery(
-              'PRAGMA busy_timeout = ${busyTimeout.inMilliseconds}');
+            'PRAGMA busy_timeout = ${busyTimeout.inMilliseconds}',
+          );
         } catch (_) {
           // No busy timeout: contention surfaces as SQLITE_BUSY, which the
           // write coordinator retries. Degraded, not broken.
@@ -180,6 +180,12 @@ class AppDatabase {
         if (oldVersion < 30) {
           await _applyV30(db);
         }
+        if (oldVersion < 31) {
+          await _applyV31(db);
+        }
+        if (oldVersion < 32) {
+          await _applyV32(db);
+        }
       },
     );
     // Four isolates open this file and any of them can be killed mid-write.
@@ -227,6 +233,7 @@ class AppDatabase {
       'chat_messages',
       'audit_logs',
       'attachments',
+      'recordings',
       'transcripts',
       'settings',
       // v23: agent-defined collections and their records.
@@ -522,19 +529,23 @@ class AppDatabase {
     await _applyV28(db);
     await _applyV29(db);
     await _applyV30(db);
+    await _applyV31(db);
+    await _applyV32(db);
 
+    await db.execute('CREATE INDEX idx_tasks_status ON tasks(status)');
+    await db.execute('CREATE INDEX idx_tasks_due_at ON tasks(due_at)');
     await db.execute(
-        'CREATE INDEX idx_tasks_status ON tasks(status)');
+      'CREATE INDEX idx_reminders_remind_at ON reminders(remind_at)',
+    );
     await db.execute(
-        'CREATE INDEX idx_tasks_due_at ON tasks(due_at)');
+      'CREATE INDEX idx_schedule_start_at ON schedule_items(start_at)',
+    );
     await db.execute(
-        'CREATE INDEX idx_reminders_remind_at ON reminders(remind_at)');
+      'CREATE INDEX idx_tool_calls_created ON tool_calls(created_at)',
+    );
     await db.execute(
-        'CREATE INDEX idx_schedule_start_at ON schedule_items(start_at)');
-    await db.execute(
-        'CREATE INDEX idx_tool_calls_created ON tool_calls(created_at)');
-    await db.execute(
-        'CREATE INDEX idx_chat_created ON chat_messages(created_at)');
+      'CREATE INDEX idx_chat_created ON chat_messages(created_at)',
+    );
   }
 
   /// Tables added in schema v2 (Phases 3-6: scheduler runs, browser
@@ -592,7 +603,8 @@ class AppDatabase {
     ''');
 
     await db.execute(
-        'CREATE INDEX IF NOT EXISTS idx_job_runs_job ON job_runs(job_id)');
+      'CREATE INDEX IF NOT EXISTS idx_job_runs_job ON job_runs(job_id)',
+    );
   }
 
   /// Tables added in schema v3: user-supplied emails for the agent to
@@ -613,8 +625,9 @@ class AppDatabase {
       )
     ''');
     await db.execute(
-        'CREATE INDEX IF NOT EXISTS idx_email_created '
-        'ON email_items(created_at)');
+      'CREATE INDEX IF NOT EXISTS idx_email_created '
+      'ON email_items(created_at)',
+    );
   }
 
   /// Schema v4: IMAP/SMTP mail accounts, email dedupe ids, task recurrence.
@@ -677,8 +690,9 @@ class AppDatabase {
   static Future<void> _applyV8(Database db) async {
     try {
       await db.execute(
-          'ALTER TABLE schedule_items ADD COLUMN lead_time_minutes '
-          'INTEGER DEFAULT 0');
+        'ALTER TABLE schedule_items ADD COLUMN lead_time_minutes '
+        'INTEGER DEFAULT 0',
+      );
     } catch (_) {
       // Column already exists (fresh database created it inline).
     }
@@ -689,8 +703,10 @@ class AppDatabase {
   /// nothing stored).
   static Future<void> _applyV9(Database db) async {
     try {
-      await db.execute("ALTER TABLE mail_accounts ADD COLUMN auth_type "
-          "TEXT NOT NULL DEFAULT 'password'");
+      await db.execute(
+        "ALTER TABLE mail_accounts ADD COLUMN auth_type "
+        "TEXT NOT NULL DEFAULT 'password'",
+      );
     } catch (_) {
       // Column already exists.
     }
@@ -749,13 +765,18 @@ class AppDatabase {
       )
     ''');
     await db.execute(
-        'CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_entities_external '
-        'ON agent_entities(external_source, external_id) '
-        'WHERE external_source IS NOT NULL AND external_id IS NOT NULL');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_agent_entities_type '
-        'ON agent_entities(entity_type)');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_agent_entities_name '
-        'ON agent_entities(canonical_name)');
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_entities_external '
+      'ON agent_entities(external_source, external_id) '
+      'WHERE external_source IS NOT NULL AND external_id IS NOT NULL',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_agent_entities_type '
+      'ON agent_entities(entity_type)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_agent_entities_name '
+      'ON agent_entities(canonical_name)',
+    );
 
     await db.execute('''
       CREATE TABLE IF NOT EXISTS entity_relationships (
@@ -775,14 +796,17 @@ class AppDatabase {
       )
     ''');
     await db.execute(
-        'CREATE INDEX IF NOT EXISTS idx_entity_relationships_source '
-        'ON entity_relationships(source_entity_id)');
+      'CREATE INDEX IF NOT EXISTS idx_entity_relationships_source '
+      'ON entity_relationships(source_entity_id)',
+    );
     await db.execute(
-        'CREATE INDEX IF NOT EXISTS idx_entity_relationships_target '
-        'ON entity_relationships(target_entity_id)');
+      'CREATE INDEX IF NOT EXISTS idx_entity_relationships_target '
+      'ON entity_relationships(target_entity_id)',
+    );
     await db.execute(
-        'CREATE INDEX IF NOT EXISTS idx_entity_relationships_type '
-        'ON entity_relationships(relationship_type)');
+      'CREATE INDEX IF NOT EXISTS idx_entity_relationships_type '
+      'ON entity_relationships(relationship_type)',
+    );
 
     await db.execute('''
       CREATE TABLE IF NOT EXISTS active_entity_context (
@@ -824,13 +848,18 @@ class AppDatabase {
           updated_at TEXT NOT NULL
       )
     ''');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_agent_memories_type '
-        'ON agent_memories(memory_type)');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_agent_memories_source '
-        'ON agent_memories(source_type, source_id)');
     await db.execute(
-        'CREATE INDEX IF NOT EXISTS idx_agent_memories_expiration '
-        'ON agent_memories(expires_at)');
+      'CREATE INDEX IF NOT EXISTS idx_agent_memories_type '
+      'ON agent_memories(memory_type)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_agent_memories_source '
+      'ON agent_memories(source_type, source_id)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_agent_memories_expiration '
+      'ON agent_memories(expires_at)',
+    );
 
     await db.execute('''
       CREATE TABLE IF NOT EXISTS memory_entities (
@@ -841,8 +870,10 @@ class AppDatabase {
           FOREIGN KEY(entity_id) REFERENCES agent_entities(id)
       )
     ''');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_memory_entities_entity '
-        'ON memory_entities(entity_id)');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_memory_entities_entity '
+      'ON memory_entities(entity_id)',
+    );
   }
 
   /// Schema v13 (migration 3): versioned workflow skills, their steps, and
@@ -867,8 +898,9 @@ class AppDatabase {
       )
     ''');
     await db.execute(
-        'CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_skills_name_version '
-        'ON workflow_skills(name, version)');
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_skills_name_version '
+      'ON workflow_skills(name, version)',
+    );
 
     await db.execute('''
       CREATE TABLE IF NOT EXISTS workflow_skill_steps (
@@ -943,8 +975,9 @@ class AppDatabase {
       )
     ''');
     await db.execute(
-        'CREATE INDEX IF NOT EXISTS idx_completion_contracts_turn '
-        'ON completion_contracts(agent_turn_id)');
+      'CREATE INDEX IF NOT EXISTS idx_completion_contracts_turn '
+      'ON completion_contracts(agent_turn_id)',
+    );
 
     await db.execute('''
       CREATE TABLE IF NOT EXISTS completion_contract_actions (
@@ -974,8 +1007,9 @@ class AppDatabase {
       )
     ''');
     await db.execute(
-        'CREATE INDEX IF NOT EXISTS idx_idempotency_records_created '
-        'ON idempotency_records(created_at)');
+      'CREATE INDEX IF NOT EXISTS idx_idempotency_records_created '
+      'ON idempotency_records(created_at)',
+    );
   }
 
   /// Schema v16 (migration 6): replay traces plus evaluation scenarios and
@@ -1001,10 +1035,14 @@ class AppDatabase {
           created_at TEXT NOT NULL
       )
     ''');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_replay_traces_turn '
-        'ON replay_traces(agent_turn_id)');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_replay_traces_created '
-        'ON replay_traces(created_at)');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_replay_traces_turn '
+      'ON replay_traces(agent_turn_id)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_replay_traces_created '
+      'ON replay_traces(created_at)',
+    );
 
     await db.execute('''
       CREATE TABLE IF NOT EXISTS evaluation_scenarios (
@@ -1072,20 +1110,21 @@ class AppDatabase {
     // right shape later, so skip rather than fail the whole upgrade.
     Future<bool> hasTable(String table) async {
       final rows = await db.rawQuery(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-          [table]);
+        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+        [table],
+      );
       return rows.isNotEmpty;
     }
 
-    Future<void> addColumns(
-        String table, Map<String, String> columns) async {
+    Future<void> addColumns(String table, Map<String, String> columns) async {
       final existing = await db.rawQuery('PRAGMA table_info($table)');
       if (existing.isEmpty) return;
       final names = existing.map((c) => c['name']).toSet();
       for (final entry in columns.entries) {
         if (!names.contains(entry.key)) {
           await db.execute(
-              'ALTER TABLE $table ADD COLUMN ${entry.key} ${entry.value}');
+            'ALTER TABLE $table ADD COLUMN ${entry.key} ${entry.value}',
+          );
         }
       }
     }
@@ -1107,10 +1146,14 @@ class AppDatabase {
     if (await hasTable('job_runs')) {
       // NULL scheduled_for values stay distinct under SQLite's unique-index
       // semantics, so legacy rows never collide with each other.
-      await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS '
-          'idx_job_runs_occurrence ON job_runs(job_id, scheduled_for)');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_job_runs_status '
-          'ON job_runs(status)');
+      await db.execute(
+        'CREATE UNIQUE INDEX IF NOT EXISTS '
+        'idx_job_runs_occurrence ON job_runs(job_id, scheduled_for)',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_job_runs_status '
+        'ON job_runs(status)',
+      );
     }
 
     await addColumns('scheduled_jobs', {
@@ -1141,9 +1184,11 @@ class AppDatabase {
     // them, so mark them explicit and confirmed rather than leaving them
     // looking like low-confidence guesses that expiry might sweep up.
     if (await hasTable('agent_behaviors')) {
-      await db.execute("UPDATE agent_behaviors SET source = 'explicit', "
-          'confidence = 1.0, last_confirmed_at = created_at '
-          "WHERE approved_by_user = 1 OR created_by = 'user'");
+      await db.execute(
+        "UPDATE agent_behaviors SET source = 'explicit', "
+        'confidence = 1.0, last_confirmed_at = created_at '
+        "WHERE approved_by_user = 1 OR created_by = 'user'",
+      );
     }
 
     await db.execute('''
@@ -1156,8 +1201,10 @@ class AppDatabase {
           created_at TEXT NOT NULL
       )
     ''');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_diagnostics_created '
-        'ON diagnostic_events(created_at)');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_diagnostics_created '
+      'ON diagnostic_events(created_at)',
+    );
   }
 
   /// Schema v19: memory lifecycle and provenance, creation provenance on
@@ -1179,7 +1226,8 @@ class AppDatabase {
       for (final entry in columns.entries) {
         if (!names.contains(entry.key)) {
           await db.execute(
-              'ALTER TABLE $table ADD COLUMN ${entry.key} ${entry.value}');
+            'ALTER TABLE $table ADD COLUMN ${entry.key} ${entry.value}',
+          );
         }
       }
     }
@@ -1198,24 +1246,34 @@ class AppDatabase {
       'contradicted_by_memory_id': 'TEXT',
       'reinforcement_count': 'INTEGER NOT NULL DEFAULT 1',
     });
-    final memoryColumns = await db.rawQuery('PRAGMA table_info(agent_memories)');
+    final memoryColumns = await db.rawQuery(
+      'PRAGMA table_info(agent_memories)',
+    );
     if (memoryColumns.isNotEmpty) {
       // Rows written before provenance existed came from the deterministic
       // candidate generator, which only ever derived them from application
       // state - so backfilling them as inferences is accurate, not
       // optimistic.
-      await db.execute('UPDATE agent_memories SET observed_at = created_at '
-          'WHERE observed_at IS NULL');
-      await db.execute('UPDATE agent_memories SET valid_from = created_at '
-          'WHERE valid_from IS NULL');
-      await db.execute("UPDATE agent_memories SET provenance = 'user_statement', "
-          'last_confirmed_at = updated_at WHERE user_confirmed = 1');
       await db.execute(
-          'CREATE INDEX IF NOT EXISTS idx_agent_memories_topic '
-          'ON agent_memories(topic_scope)');
+        'UPDATE agent_memories SET observed_at = created_at '
+        'WHERE observed_at IS NULL',
+      );
       await db.execute(
-          'CREATE INDEX IF NOT EXISTS idx_agent_memories_validity '
-          'ON agent_memories(valid_until)');
+        'UPDATE agent_memories SET valid_from = created_at '
+        'WHERE valid_from IS NULL',
+      );
+      await db.execute(
+        "UPDATE agent_memories SET provenance = 'user_statement', "
+        'last_confirmed_at = updated_at WHERE user_confirmed = 1',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_agent_memories_topic '
+        'ON agent_memories(topic_scope)',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_agent_memories_validity '
+        'ON agent_memories(valid_until)',
+      );
     }
 
     // Creation provenance. Every record the agent creates records the job,
@@ -1243,8 +1301,10 @@ class AppDatabase {
     for (final table in ['tasks', 'reminders', 'schedule_items']) {
       final columns = await db.rawQuery('PRAGMA table_info($table)');
       if (columns.isEmpty) continue;
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_${table}_origin_run '
-          'ON $table(origin_run_id)');
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_${table}_origin_run '
+        'ON $table(origin_run_id)',
+      );
     }
 
     // Structured conversation capsules: semantic compaction of a topic that
@@ -1270,8 +1330,9 @@ class AppDatabase {
       )
     ''');
     await db.execute(
-        'CREATE UNIQUE INDEX IF NOT EXISTS idx_capsules_conversation_topic '
-        'ON conversation_capsules(conversation_id, topic_id)');
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_capsules_conversation_topic '
+      'ON conversation_capsules(conversation_id, topic_id)',
+    );
 
     // Token-estimation calibration: measured estimate-vs-actual per model,
     // so the estimator learns each provider's tokenizer instead of assuming
@@ -1289,8 +1350,9 @@ class AppDatabase {
       )
     ''');
     await db.execute(
-        'CREATE INDEX IF NOT EXISTS idx_token_calibration_model '
-        'ON token_calibration_samples(model_identifier, created_at)');
+      'CREATE INDEX IF NOT EXISTS idx_token_calibration_model '
+      'ON token_calibration_samples(model_identifier, created_at)',
+    );
 
     // Service circuit breakers: one row per (service, account) so a broken
     // mail account stops being hammered without taking the others down.
@@ -1325,11 +1387,13 @@ class AppDatabase {
       )
     ''');
     await db.execute(
-        'CREATE UNIQUE INDEX IF NOT EXISTS idx_trigger_firings_event '
-        'ON behavior_trigger_firings(behavior_id, event_id)');
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_trigger_firings_event '
+      'ON behavior_trigger_firings(behavior_id, event_id)',
+    );
     await db.execute(
-        'CREATE INDEX IF NOT EXISTS idx_trigger_firings_day '
-        'ON behavior_trigger_firings(behavior_id, fired_on)');
+      'CREATE INDEX IF NOT EXISTS idx_trigger_firings_day '
+      'ON behavior_trigger_firings(behavior_id, fired_on)',
+    );
   }
 
   /// Schema v20: the daily planning board.
@@ -1370,14 +1434,18 @@ class AppDatabase {
           updated_at TEXT NOT NULL
       )
     ''');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_day_plan_date '
-        'ON day_plan_entries(plan_date, start_minute)');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_day_plan_date '
+      'ON day_plan_entries(plan_date, start_minute)',
+    );
     // One card per task per day: planning something already on the board
     // moves it instead of duplicating it. Partial, so ad-hoc blocks (no
     // source) can repeat as often as the user likes.
-    await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_day_plan_source '
-        'ON day_plan_entries(plan_date, source_type, source_id) '
-        'WHERE source_id IS NOT NULL');
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_day_plan_source '
+      'ON day_plan_entries(plan_date, source_type, source_id) '
+      'WHERE source_id IS NOT NULL',
+    );
   }
 
   /// Schema v21: messages from chat apps (WhatsApp first), captured from
@@ -1427,18 +1495,25 @@ class AppDatabase {
           created_at TEXT NOT NULL
       )
     ''');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_inbound_created '
-        'ON inbound_messages(created_at)');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_inbound_created '
+      'ON inbound_messages(created_at)',
+    );
     // The digest queue is read as "undigested, oldest first" on every sync
     // and every trigger firing, which is the one query that runs whether or
     // not the user is looking at the app.
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_inbound_digested '
-        'ON inbound_messages(digested, created_at)');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_inbound_conversation '
-        'ON inbound_messages(channel, conversation_id, sent_at)');
     await db.execute(
-        'CREATE UNIQUE INDEX IF NOT EXISTS idx_inbound_external '
-        'ON inbound_messages(external_id) WHERE external_id IS NOT NULL');
+      'CREATE INDEX IF NOT EXISTS idx_inbound_digested '
+      'ON inbound_messages(digested, created_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_inbound_conversation '
+      'ON inbound_messages(channel, conversation_id, sent_at)',
+    );
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_inbound_external '
+      'ON inbound_messages(external_id) WHERE external_id IS NOT NULL',
+    );
   }
 
   /// Schema v22: per-job notification muting.
@@ -1452,8 +1527,10 @@ class AppDatabase {
     final existing = await db.rawQuery('PRAGMA table_info(scheduled_jobs)');
     if (existing.isEmpty) return; // created with the column on fresh installs
     if (existing.any((c) => c['name'] == 'mute_notifications')) return;
-    await db.execute('ALTER TABLE scheduled_jobs ADD COLUMN '
-        'mute_notifications INTEGER NOT NULL DEFAULT 0');
+    await db.execute(
+      'ALTER TABLE scheduled_jobs ADD COLUMN '
+      'mute_notifications INTEGER NOT NULL DEFAULT 0',
+    );
   }
 
   /// Schema v23: agent-defined data collections, so a built feature (notes,
@@ -1481,8 +1558,10 @@ class AppDatabase {
     ''');
     // Serves the one hot read: every screen render over a collection
     // fetches its records by collection name.
-    await db.execute('CREATE INDEX IF NOT EXISTS '
-        'idx_user_records_collection ON user_records(collection)');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS '
+      'idx_user_records_collection ON user_records(collection)',
+    );
   }
 
   /// Schema v24: raise the job backstop timeout so a background turn on a
@@ -1494,11 +1573,14 @@ class AppDatabase {
     // scheduled_jobs yet; it is created with the new default later, so
     // there is nothing to move.
     final rows = await db.rawQuery(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-        ['scheduled_jobs']);
+      "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+      ['scheduled_jobs'],
+    );
     if (rows.isEmpty) return;
-    await db.execute('UPDATE scheduled_jobs SET timeout_seconds = 1800 '
-        'WHERE timeout_seconds = 300');
+    await db.execute(
+      'UPDATE scheduled_jobs SET timeout_seconds = 1800 '
+      'WHERE timeout_seconds = 300',
+    );
   }
 
   /// Schema v25: message media — the photos and voice notes a captured chat
@@ -1577,12 +1659,17 @@ class AppDatabase {
   /// rows by status, oldest first); `kind` leads because a media table is
   /// overwhelmingly photos and the pass never asks for those.
   static Future<void> _applyV26(Database db) async {
-    await db.execute('ALTER TABLE inbound_media ADD COLUMN '
-        "transcript_status TEXT NOT NULL DEFAULT 'none'");
-    await db.execute('ALTER TABLE inbound_media ADD COLUMN '
-        'transcript_attempts INTEGER NOT NULL DEFAULT 0');
     await db.execute(
-        'ALTER TABLE inbound_media ADD COLUMN transcribed_at TEXT');
+      'ALTER TABLE inbound_media ADD COLUMN '
+      "transcript_status TEXT NOT NULL DEFAULT 'none'",
+    );
+    await db.execute(
+      'ALTER TABLE inbound_media ADD COLUMN '
+      'transcript_attempts INTEGER NOT NULL DEFAULT 0',
+    );
+    await db.execute(
+      'ALTER TABLE inbound_media ADD COLUMN transcribed_at TEXT',
+    );
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_inbound_media_transcript '
       'ON inbound_media(kind, transcript_status)',
@@ -1691,8 +1778,10 @@ class AppDatabase {
           consumed_at TEXT
       )
     ''');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_brain_signals_open '
-        'ON brain_signals(resolved_at, consumed_at)');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_brain_signals_open '
+      'ON brain_signals(resolved_at, consumed_at)',
+    );
     await db.execute('''
       CREATE TABLE IF NOT EXISTS insights (
           id TEXT PRIMARY KEY,
@@ -1713,10 +1802,14 @@ class AppDatabase {
           expires_at TEXT
       )
     ''');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_insights_status '
-        'ON insights(status, created_at)');
-    await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_insights_dedupe '
-        'ON insights(dedupe_key) WHERE dedupe_key IS NOT NULL');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_insights_status '
+      'ON insights(status, created_at)',
+    );
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_insights_dedupe '
+      'ON insights(dedupe_key) WHERE dedupe_key IS NOT NULL',
+    );
     await db.execute('''
       CREATE TABLE IF NOT EXISTS approvals (
           id TEXT PRIMARY KEY,
@@ -1740,12 +1833,16 @@ class AppDatabase {
           expires_at TEXT
       )
     ''');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_approvals_status '
-        'ON approvals(status, created_at)');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_approvals_status '
+      'ON approvals(status, created_at)',
+    );
     // One proposal per thing. A dismissed proposal keeps its key, which is
     // what stops Exa asking the same question again on the next pass.
-    await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_dedupe '
-        'ON approvals(dedupe_key) WHERE dedupe_key IS NOT NULL');
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_dedupe '
+      'ON approvals(dedupe_key) WHERE dedupe_key IS NOT NULL',
+    );
     await db.execute('''
       CREATE TABLE IF NOT EXISTS api_watches (
           id TEXT PRIMARY KEY,
@@ -1776,18 +1873,22 @@ class AppDatabase {
           truncated INTEGER NOT NULL DEFAULT 0
       )
     ''');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_api_snapshots_watch '
-        'ON api_snapshots(watch_id, taken_at)');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_api_snapshots_watch '
+      'ON api_snapshots(watch_id, taken_at)',
+    );
 
     // Fixture databases in the migration tests can predate `tasks`; a fresh
     // install creates it in _onCreate before this runs.
     final tasks = await db.rawQuery(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'");
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'",
+    );
     if (tasks.isNotEmpty) {
       final columns = await db.rawQuery('PRAGMA table_info(tasks)');
       if (!columns.any((c) => c['name'] == 'estimate_minutes')) {
-        await db
-            .execute('ALTER TABLE tasks ADD COLUMN estimate_minutes INTEGER');
+        await db.execute(
+          'ALTER TABLE tasks ADD COLUMN estimate_minutes INTEGER',
+        );
       }
     }
   }
@@ -1814,10 +1915,14 @@ class AppDatabase {
           created_at TEXT NOT NULL
       )
     ''');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_system_one_purpose '
-        'ON system_one_decisions(purpose, created_at)');
-    await db.execute('CREATE INDEX IF NOT EXISTS idx_system_one_subject '
-        'ON system_one_decisions(subject)');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_system_one_purpose '
+      'ON system_one_decisions(purpose, created_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_system_one_subject '
+      'ON system_one_decisions(subject)',
+    );
   }
 
   /// Schema v30: no new tables. Captured chats that were keyed by a busy
@@ -1826,6 +1931,72 @@ class AppDatabase {
   /// made are dropped - see [SplitChatMerge].
   static Future<void> _applyV30(Database db) async {
     await SplitChatMerge.run(db);
+  }
+
+  /// Schema v31: saved recordings and their optional transcription/alert
+  /// state. A recording row points at an audio file kept by Exa; voice-note
+  /// imports carry a unique `origin_ref` so the same chat media row can never
+  /// create two recordings on concurrent drains.
+  static Future<void> _applyV31(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS recordings (
+          id TEXT PRIMARY KEY,
+          source TEXT NOT NULL,
+          title TEXT,
+          contact TEXT,
+          audio_path TEXT NOT NULL,
+          mime_type TEXT,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          started_at TEXT NOT NULL,
+          ended_at TEXT NOT NULL,
+          transcript_text TEXT,
+          transcript_status TEXT NOT NULL DEFAULT 'none',
+          transcript_error TEXT,
+          transcript_id TEXT,
+          origin_ref TEXT,
+          notified_at TEXT,
+          seen_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_recordings_origin_ref '
+      'ON recordings(origin_ref) WHERE origin_ref IS NOT NULL',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_recordings_started_at '
+      'ON recordings(started_at DESC)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_recordings_seen_at '
+      'ON recordings(seen_at)',
+    );
+  }
+
+  /// Schema v32: automatic transcription and task proposals on saved
+  /// recordings. `task_status` tracks whether the transcript has been sent
+  /// through task extraction, independently of the transcript itself, so a
+  /// transcript rewrite can queue it again without redoing audio work.
+  static Future<void> _applyV32(Database db) async {
+    final columns = {
+      for (final row in await db.rawQuery('PRAGMA table_info(recordings)'))
+        row['name'] as String? ?? '',
+    };
+    if (!columns.contains('task_status')) {
+      await db.execute(
+        "ALTER TABLE recordings ADD COLUMN task_status TEXT NOT NULL "
+        "DEFAULT 'none'",
+      );
+    }
+    if (!columns.contains('task_error')) {
+      await db.execute('ALTER TABLE recordings ADD COLUMN task_error TEXT');
+    }
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_recordings_task_status '
+      'ON recordings(task_status, transcript_status)',
+    );
   }
 
   /// Schema v5: high-risk phone-calendar writes the user must approve

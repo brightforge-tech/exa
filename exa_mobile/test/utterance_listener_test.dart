@@ -3,10 +3,11 @@ import 'package:flutter_test/flutter_test.dart';
 
 /// A recogniser that behaves like Android's: each session ends at the
 /// first pause, with whatever it heard marked final.
-class FakeRecognizer implements RecognizerPort {
+class FakeRecognizer implements RecognizerPort, RecognizerCleanup {
   bool _listening = false;
   void Function(String, bool)? _onWords;
   int starts = 0;
+  int finishes = 0;
 
   @override
   bool get isListening => _listening;
@@ -21,6 +22,9 @@ class FakeRecognizer implements RecognizerPort {
   @override
   Future<void> stop() async => _listening = false;
 
+  @override
+  Future<void> finish() async => finishes++;
+
   void hear(String words) => _onWords?.call(words, false);
 
   /// The engine's own end-of-session at a short pause.
@@ -31,13 +35,13 @@ class FakeRecognizer implements RecognizerPort {
 }
 
 UtteranceListener listener(FakeRecognizer r) => UtteranceListener(
-      r,
-      endSilence: const Duration(milliseconds: 400),
-      noSpeech: const Duration(milliseconds: 600),
-      maxLength: const Duration(seconds: 5),
-      pollEvery: const Duration(milliseconds: 20),
-      restartAfter: const Duration(milliseconds: 20),
-    );
+  r,
+  endSilence: const Duration(milliseconds: 400),
+  noSpeech: const Duration(milliseconds: 600),
+  maxLength: const Duration(seconds: 5),
+  pollEvery: const Duration(milliseconds: 20),
+  restartAfter: const Duration(milliseconds: 20),
+);
 
 Future<void> wait(int ms) => Future<void>.delayed(Duration(milliseconds: ms));
 
@@ -95,5 +99,15 @@ void main() {
     r.hear('never mind this');
     l.cancel();
     expect(await heard, isNull);
+    expect(r.finishes, 1);
+  });
+
+  test('port finish releases after the engine stopped itself', () async {
+    final r = FakeRecognizer();
+    final heard = listener(r).listen();
+    await wait(30);
+    r.pause('done');
+    expect(await heard, 'done');
+    expect(r.finishes, 1);
   });
 }

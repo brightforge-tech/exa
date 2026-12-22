@@ -511,6 +511,158 @@ class FastRouter {
     }
   }
 
+  /// Below this the task only matters when it finds something; from here up
+  /// it is told every time, which is also what an unsure answer gets.
+  ///
+  /// Measured on d1-3B with 18 made-up tasks: reports, briefings and reviews
+  /// scored 0.81-0.98, tasks that watch for something 0.07-0.31.
+  static const reportsBelow = 0.4;
+
+  static const taskKindQuestion = NoulQuestion(
+    'Does the user expect a message from this task every time it runs?',
+    yesMeans: 'the task is to write or send something each time: a summary, '
+        'report, briefing, review or answer',
+    noMeans: 'the task watches or checks for something, and only matters '
+        'when it finds something',
+  );
+
+  /// Whether the user wants to hear from [task] on every run. Null when the
+  /// model cannot say (not set up, unreachable): nothing is decided then.
+  Future<bool?> taskReportsEveryTime(String task, String schedule) async {
+    try {
+      final c = client ?? await SystemOneClient.fromSettings(settings);
+      if (c == null || task.trim().isEmpty) return null;
+      final result = await c.decide(
+        state: 'The user scheduled this task, $schedule: '
+            '"${_clip(task.trim(), maxResultChars)}"',
+        questions: const {'q': taskKindQuestion},
+      );
+      final p = result.answers['q']?.noul;
+      if (p == null) return null;
+      await _keep(FastDecisions.purposeTaskKind, task, p, true, result);
+      return p >= reportsBelow;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// A result is kept to the job history when both answers are below this.
+  ///
+  /// Measured on d1-3B with 58 made-up results, 30 of them not used to pick
+  /// the numbers. With [personalNewsQuestion], all 30 worth telling are told;
+  /// 22 of 28 routine ones are kept quiet.
+  static const resultQuietBelow = 0.2;
+
+  /// With no news at all in it (under [noNewsBelow]), a result needs a
+  /// clearer sign that the task found what it was for. The model is shaky on
+  /// "anything that needs me" when all that came was a sticker.
+  static const noNewsBelow = 0.05;
+  static const hitQuietBelow = 0.45;
+
+  /// Longer results are told unasked: a cut one could hide the very line
+  /// that matters.
+  static const maxResultChars = 3000;
+
+  /// Asked with the task's own words: did what it is for happen?
+  static const taskHitQuestion = NoulQuestion(
+    'Did the thing this task watches for happen, or did the check fail?',
+    yesMeans: 'the result says it was found, the limit was crossed, there is '
+        'a problem, or the check could not be done',
+    noMeans: 'the result says it was not found, the limit was not crossed, '
+        'or everything is normal',
+  );
+
+  /// Asked about the result alone. Knowing the task makes the model overlook
+  /// news the task was not about ("the meeting is cancelled").
+  static const resultNewsQuestion = NoulQuestion(
+    'Does this report tell the user something they need to know?',
+    yesMeans: 'a change of plans, a problem, a security or money warning, a '
+        'deadline, personal or real news, or someone wanting something from '
+        'them',
+    noMeans: 'nothing was found, all is normal, or only small talk, '
+        'reactions, greetings, links, adverts, newsletters, receipts or '
+        'automatic notices',
+  );
+
+  /// Asked beside [resultNewsQuestion], which misses family news ("your
+  /// mother had a fall but is fine" scored 0.17). On 23 made-up results such
+  /// news scored 0.94-0.99 here and everything else at most 0.39.
+  static const personalNewsQuestion = NoulQuestion(
+    'Does this report say that something happened in the life of someone the '
+        'user knows?',
+    yesMeans: 'an accident, illness, hospital, death, birth, exam, new job, '
+        'engagement, arrest, or other good or bad personal news',
+    noMeans: 'no such event: only greetings, jokes, thanks, photos, links, '
+        'adverts, orders, prices, status checks or everyday chat',
+  );
+  static const personalNewsAt = 0.6;
+
+  static bool isQuietResult({required double hit, required double news}) =>
+      (hit < resultQuietBelow && news < resultQuietBelow) ||
+      (news < noNewsBelow && hit < hitQuietBelow);
+
+  /// Whether [result] - of a run of [task] that changed nothing - is worth a
+  /// chat card and a notification. True whenever the model cannot say: not
+  /// set up, unreachable, or unsure. Never throws.
+  Future<bool> taskWorthTelling({
+    required String task,
+    required String result,
+  }) async {
+    try {
+      final text = result.trim();
+      if (text.isEmpty || text.length > maxResultChars) return true;
+      final c = client ?? await SystemOneClient.fromSettings(settings);
+      if (c == null) return true;
+      var last = await c.decide(
+        state: 'An assistant ran a check for the user and reported: "$text"',
+        questions: const {
+          'news': resultNewsQuestion,
+          'personal': personalNewsQuestion,
+        },
+      );
+      final news = last.answers['news']?.noul;
+      final personal = last.answers['personal']?.noul;
+      if (news == null || personal == null) return true;
+      var p = personal >= personalNewsAt && personal > news ? personal : news;
+      var quiet = false;
+      if (p < resultQuietBelow) {
+        last = await c.decide(
+          state: 'The user scheduled this task: '
+              '"${_clip(task.trim(), maxResultChars)}"\n'
+              'Result of this run: "$text"',
+          questions: const {'hit': taskHitQuestion},
+        );
+        final hit = last.answers['hit']?.noul;
+        if (hit == null) return true;
+        quiet = isQuietResult(hit: hit, news: news);
+        if (hit > p) p = hit;
+      }
+      await _keep(FastDecisions.purposeTaskResult, text, p, quiet, last);
+      return !quiet;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  static String _clip(String text, int max) =>
+      text.length > max ? '${text.substring(0, max)}...' : text;
+
+  /// Records a decision for Settings > Proactive. Losing the record never
+  /// loses the decision.
+  Future<void> _keep(String purpose, String subject, double p, bool applied,
+      SystemOneResult? result) async {
+    try {
+      await SystemOneDecisionRepository(database).record(SystemOneDecision(
+        purpose: purpose,
+        subject: _clip(subject.trim(), 200),
+        probability: p,
+        applied: applied,
+        model: result?.model,
+        latencyMs: result?.latencyMs,
+      ));
+    } catch (_) {}
+  }
+
   /// What something said while the assistant was working means.
   static const speechQuestion = ChoiceQuestion(
     'While the assistant was working on the request, the user said '

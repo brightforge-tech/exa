@@ -1,6 +1,7 @@
 import '../models/agent_execution_report.dart';
 import '../models/tool_execution_record.dart';
 import '../models/turn_contract.dart';
+import '../security/capability_policy.dart';
 import 'response_synthesizer.dart';
 
 /// Whether a turn found nothing to tell the user about.
@@ -27,6 +28,32 @@ class QuietTurn {
       ResponseSynthesizer.nothingNeededDoing(
           contract: contract, report: report) &&
       nothingNewRead(records);
+
+  /// Whether a turn only looked: every tool it ran reads (or tidies an
+  /// inbox), nothing was made, changed or sent, and nothing failed or waits
+  /// for a yes.
+  ///
+  /// Not quiet by itself - what was seen may be the whole point ("the site
+  /// is down"). Code cannot tell that from "all normal", so this only says
+  /// the question may be put to the fast decision model: see
+  /// `FastRouter.taskWorthTelling`.
+  static bool onlyLooked({
+    required CompletionContract contract,
+    required AgentExecutionReport report,
+    required List<ToolExecutionRecord> records,
+  }) =>
+      records.any((record) => !record.isControlPlane) &&
+      records.every((record) =>
+          record.isControlPlane ||
+          (record.status == ToolExecutionStatus.success &&
+              (ResponseSynthesizer.housekeepingTools
+                      .contains(record.toolName) ||
+                  CapabilityGate.capabilityOf(record.toolName) ==
+                      ToolCapability.read))) &&
+      ResponseSynthesizer.madeNothing(report) &&
+      contract.actions.every((action) =>
+          action.status != ContractItemStatus.failed &&
+          action.status != ContractItemStatus.awaitingConfirmation);
 
   /// Settles the actions a turn was given but had no input for.
   ///

@@ -73,6 +73,18 @@ class ExaPhonePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         channel = null
     }
 
+    /** File work off the platform thread; the answer goes back on it. */
+    private fun inBackground(result: MethodChannel.Result, work: () -> Any?) {
+        Thread {
+            val answer = try {
+                work()
+            } catch (e: Exception) {
+                null
+            }
+            mainHandler.post { result.success(answer) }
+        }.start()
+    }
+
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         try {
             when (call.method) {
@@ -106,6 +118,19 @@ class ExaPhonePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             )
                         }
                     }.start()
+                }
+                "voiceNoteFolderGranted" -> result.success(VoiceNoteFolder.granted(context))
+                "releaseVoiceNoteFolder" -> {
+                    VoiceNoteFolder.release(context)
+                    result.success(null)
+                }
+                "listVoiceNotes" -> {
+                    val since = call.argument<Number>("since")?.toLong() ?: 0L
+                    inBackground(result) { VoiceNoteFolder.list(context, since) }
+                }
+                "copyVoiceNote" -> {
+                    val id = call.argument<String>("id") ?: ""
+                    inBackground(result) { VoiceNoteFolder.copy(context, id) }
                 }
                 "sendSms" -> result.success(
                     PhoneActions.sendSms(

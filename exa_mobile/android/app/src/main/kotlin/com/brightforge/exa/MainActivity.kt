@@ -183,7 +183,12 @@ class MainActivity : FlutterActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.getStringExtra("exa_route")?.let { pendingLaunchRoute = it }
+        intent.getStringExtra("exa_route")?.let {
+            pendingLaunchRoute = it
+            // Same as an action: a tap on a recording notification can arrive
+            // over the resumed activity without a pause first.
+            overlayChannel?.invokeMethod("launchActionPushed", null)
+        }
         // A notification action on an already-running app arrives here. Push
         // it rather than waiting to be polled: the shade can be pulled over a
         // resumed activity without pausing it, so "on resume" may never come.
@@ -194,6 +199,11 @@ class MainActivity : FlutterActivity() {
         // singleTop: sharing into an already-open Exa arrives here, not in
         // configureFlutterEngine.
         messaging.offerIntent(intent)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (messaging.onActivityResult(requestCode, resultCode, data)) return
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     // onStart/onStop, not resume/pause: the app is still on screen while the

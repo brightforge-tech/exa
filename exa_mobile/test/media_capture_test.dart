@@ -1071,12 +1071,7 @@ void main() {
       // pinning an agreement nobody signed: sha256Of returns the leading
       // 32 hex of the same digest.
       final repo = File(
-        p.join(
-          'lib',
-          'data',
-          'repositories',
-          'inbound_media_repository.dart',
-        ),
+        p.join('lib', 'data', 'repositories', 'inbound_media_repository.dart'),
       ).readAsStringSync();
       expect(repo, contains('substring(0, 32)'));
     });
@@ -1160,15 +1155,27 @@ void main() {
       // sees when no transcript exists yet.
       expect(prose, contains('captured media stays on this device'));
       expect(prose, contains('never uploaded to the internet'));
-      expect(prose, contains('transcribed into text by the local AI server'));
+      expect(prose, contains('turned into text on this phone'));
       expect(prose, contains('Settings > AI provider'));
-      expect(prose, contains('audio goes only to that server'));
-      expect(prose, contains('no transcript yet shows only its size and '
-          'format'));
+      expect(prose, contains('only to the local AI server'));
+      expect(
+        prose,
+        contains(
+          'no transcript yet shows only its size and '
+          'format',
+        ),
+      );
       // The old claim must be gone, in every shape: the copy may not say
       // voice notes are untranscribed while a pass is transcribing them.
-      expect(prose, isNot(contains('Voice notes are kept but not '
-          'transcribed')));
+      expect(
+        prose,
+        isNot(
+          contains(
+            'Voice notes are kept but not '
+            'transcribed',
+          ),
+        ),
+      );
       expect(prose, isNot(contains('but not transcribed')));
     });
 
@@ -1178,13 +1185,21 @@ void main() {
       // voice notes must never be lumped in with them again.
       expect(
         prose,
-        isNot(contains('photos, voice notes and documents appear only as a '
-            'placeholder')),
+        isNot(
+          contains(
+            'photos, voice notes and documents appear only as a '
+            'placeholder',
+          ),
+        ),
       );
       expect(
         prose,
-        isNot(contains('voice notes and documents appear only as a '
-            'placeholder')),
+        isNot(
+          contains(
+            'voice notes and documents appear only as a '
+            'placeholder',
+          ),
+        ),
       );
     });
   });
@@ -1216,12 +1231,12 @@ void main() {
         expect(tables, isNotEmpty);
         final version = await upgraded.db.rawQuery('PRAGMA user_version');
         // v26 (transcript state), v27 (connected systems), v28 (the
-        // proactive layer), v29 (the fast decision log) and v30 (merged split
-        // chats) upgraded on top
-        // of the v25 media table; the media table itself is what this test
-        // is about, and it must exist with all its rows after the whole
-        // chain has run.
-        expect(version.first.values.first, 30);
+        // proactive layer), v29 (the fast decision log), v30 (merged split
+        // chats), v31 (saved recordings) and v32 (automatic recording task
+        // proposals) upgraded on top of the v25 media table; the media table
+        // itself is what this test is about, and it must exist with all its
+        // rows after the whole chain has run.
+        expect(version.first.values.first, 32);
         // The migration may only ADD. An upgrade that loses chat history to
         // buy a media table is not an upgrade.
         final kept = await upgraded.db.query(

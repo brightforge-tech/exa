@@ -72,7 +72,7 @@ object WakeEnrollment {
                 while (VoiceAudio.isCapturing && System.currentTimeMillis() < until) {
                     Thread.sleep(50)
                 }
-                val audio = record()
+                val audio = record(app)
                 if (audio == null) {
                     mapOf("error" to "Could not open the microphone.")
                 } else {
@@ -91,32 +91,19 @@ object WakeEnrollment {
 
     /** Up to [MAX_MS]; stops early once the phrase has been followed by a pause. */
     @SuppressLint("MissingPermission")
-    private fun record(): FloatArray? {
-        val minBuffer = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-        )
-        val record = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuffer, SAMPLE_RATE / 5),
-            )
-        } catch (e: Exception) {
-            return null
-        }
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            return null
-        }
-        val total = SAMPLE_RATE * MAX_MS / 1000
-        val out = FloatArray(total)
-        val block = ShortArray(SAMPLE_RATE / 10)
-        var filled = 0
-        var loudest = 0f
-        var quietSince = -1
+    private fun record(context: Context): FloatArray? {
+        SpeakerAudio.startCapture(context)
+        var record: AudioRecord? = null
         try {
+            record = openRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                ?: openRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+            if (record == null) return null
+            val total = SAMPLE_RATE * MAX_MS / 1000
+            val out = FloatArray(total)
+            val block = ShortArray(SAMPLE_RATE / 10)
+            var filled = 0
+            var loudest = 0f
+            var quietSince = -1
             record.startRecording()
             while (filled < total) {
                 val n = record.read(block, 0, minOf(block.size, total - filled))
@@ -137,11 +124,37 @@ object WakeEnrollment {
                     quietSince = -1
                 }
             }
+            return out.copyOf(filled)
         } finally {
-            try { record.stop() } catch (_: Exception) {}
-            record.release()
+            record?.let {
+                try { it.stop() } catch (_: Exception) {}
+                it.release()
+            }
+            SpeakerAudio.stopCapture()
         }
-        return out.copyOf(filled)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openRecord(source: Int): AudioRecord? {
+        val minBuffer = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+        )
+        val record = try {
+            AudioRecord(
+                source,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuffer, SAMPLE_RATE / 5),
+            )
+        } catch (e: Exception) {
+            return null
+        }
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            record.release()
+            return null
+        }
+        return record
     }
 
     private fun model() = OnlineModelConfig(

@@ -202,6 +202,43 @@ class PhoneBridge {
         {'number': number, 'text': text, 'business': business},
       ));
 
+  /// Whether the user let Exa read WhatsApp's voice-note folder.
+  Future<bool> hasVoiceNoteFolder() async =>
+      await _call<bool>('voiceNoteFolderGranted') ?? false;
+
+  Future<void> releaseVoiceNoteFolder() =>
+      _call<void>('releaseVoiceNoteFolder');
+
+  /// Finished voice notes that landed in that folder after [since]: received
+  /// and sent alike. Empty without the grant.
+  Future<List<VoiceNoteFile>> voiceNotes({required DateTime since}) async {
+    final raw = await _call<List<Object?>>(
+        'listVoiceNotes', {'since': since.millisecondsSinceEpoch});
+    return [
+      for (final map in (raw ?? const []).whereType<Map<Object?, Object?>>())
+        if (map['id'] is String &&
+            map['modified'] is int &&
+            map['duration_ms'] is int)
+          VoiceNoteFile(
+            id: map['id'] as String,
+            modified:
+                DateTime.fromMillisecondsSinceEpoch(map['modified'] as int),
+            duration: Duration(milliseconds: map['duration_ms'] as int),
+          ),
+    ];
+  }
+
+  /// Copies one of [voiceNotes] into Exa's own media directory.
+  Future<({String file, int sizeBytes, String contentHash})?> copyVoiceNote(
+      String id) async {
+    final map =
+        await _call<Map<Object?, Object?>>('copyVoiceNote', {'id': id});
+    final file = map?['file'], size = map?['size_bytes'];
+    final hash = map?['content_hash'];
+    if (file is! String || size is! int || hash is! String) return null;
+    return (file: file, sizeBytes: size, contentHash: hash);
+  }
+
   Future<bool> isInstalled(String package) async =>
       await _call<bool>('isInstalled', {'package': package}) ?? false;
 
@@ -261,3 +298,18 @@ class PhoneBridge {
 }
 
 final phoneBridgeProvider = Provider<PhoneBridge>((ref) => const PhoneBridge());
+
+/// One file in WhatsApp's voice-note folder.
+class VoiceNoteFile {
+  const VoiceNoteFile({
+    required this.id,
+    required this.modified,
+    required this.duration,
+  });
+
+  final String id;
+
+  /// When it finished arriving (or was recorded, for one the user sent).
+  final DateTime modified;
+  final Duration duration;
+}

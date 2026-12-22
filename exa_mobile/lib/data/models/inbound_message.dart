@@ -123,13 +123,39 @@ class InboundMessage {
   /// new read path. The media reference and its note stay attached: the note
   /// is still what `media_id` on that media item answers with.
   String get displayBody {
-    if (body.isNotEmpty) return body;
+    if (body.isNotEmpty && !_announcesVoiceNote) return body;
     for (final item in media) {
       if (item.kind == InboundMedia.kindAudio && item.isTranscribed) {
         return item.transcriptText!;
       }
     }
-    return summary ?? '';
+    return body.isNotEmpty ? body : summary ?? '';
+  }
+
+  /// WhatsApp's stand-in text for a voice note: "🎤 Voice message (0:12)".
+  static final _voiceNoteText = RegExp(
+    r'^(?:\u{1F3A4}|\u{1F399}\u{FE0F}?)\s*[^\n:]{0,40}?\((\d+):(\d\d)\)$|'
+    r'^(?:\u{1F3A4}\s*)?voice (?:message|note)\s*(?:\((\d+):(\d\d)\))?$',
+    unicode: true,
+    caseSensitive: false,
+  );
+
+  bool get _announcesVoiceNote => _voiceNoteText.hasMatch(body.trim());
+
+  /// Announced as a voice note, with no audio to go with it yet.
+  bool get isUnheardVoiceNote =>
+      media.isEmpty &&
+      (body.isEmpty
+          ? summary == InboundMedia.unheardVoiceNote
+          : _announcesVoiceNote);
+
+  /// How long the voice note is, when its text said so.
+  Duration? get announcedLength {
+    final match = _voiceNoteText.firstMatch(body.trim());
+    final minutes = match?.group(1) ?? match?.group(3);
+    final seconds = match?.group(2) ?? match?.group(4);
+    if (minutes == null || seconds == null) return null;
+    return Duration(minutes: int.parse(minutes), seconds: int.parse(seconds));
   }
 
   /// A stable content hash for

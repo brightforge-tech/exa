@@ -60,12 +60,15 @@ class WakeWordService : Service() {
         const val KEY_LAST_ERROR = "wake_last_error"
         const val KEY_DETECTIONS = "wake_detections"
         const val KEY_LAST_DETECTION = "wake_last_detection"
+        const val KEY_RECORD_ENABLED = "record_conversations"
+        const val KEY_RECORD_SET = "record_conversations_set"
 
         const val ACTION_START = "com.brightforge.exa.voice.WAKE_START"
         const val ACTION_STOP = "com.brightforge.exa.voice.WAKE_STOP"
         const val ACTION_PAUSE = "com.brightforge.exa.voice.WAKE_PAUSE"
         const val ACTION_RESUME = "com.brightforge.exa.voice.WAKE_RESUME"
         const val ACTION_RELOAD = "com.brightforge.exa.voice.WAKE_RELOAD"
+        const val ACTION_STOP_RECORDING = "com.brightforge.exa.voice.RECORDING_STOP"
 
         const val DEFAULT_PHRASE = "Hey Exa"
 
@@ -151,9 +154,29 @@ class WakeWordService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                // From the notification's "Stop listening" as well as from
+                // From the notification's stop action as well as from
                 // Settings: either way the user means off until turned on.
-                prefs(this).edit().putBoolean(KEY_ENABLED, false).apply()
+                prefs(this).edit()
+                    .putBoolean(KEY_ENABLED, false)
+                    .putBoolean(KEY_RECORD_ENABLED, false)
+                    .apply()
+                stopEverything()
+                return START_NOT_STICKY
+            }
+            ACTION_STOP_RECORDING -> {
+                prefs(this).edit()
+                    .putBoolean(KEY_RECORD_ENABLED, false)
+                    .putBoolean(KEY_RECORD_SET, true)
+                    .apply()
+                val wakeWanted = prefs(this).getBoolean(KEY_ENABLED, false) &&
+                    isConfigured(this)
+                val wasListening = detecting
+                stopDetection()
+                if (wakeWanted) {
+                    if (wasListening) startDetection()
+                    updateNotification()
+                    return START_STICKY
+                }
                 stopEverything()
                 return START_NOT_STICKY
             }
@@ -182,7 +205,10 @@ class WakeWordService : Service() {
             }
         }
         // ACTION_START, or the system restarting a sticky service.
-        if (!prefs(this).getBoolean(KEY_ENABLED, false) || !isConfigured(this)) {
+        val p = prefs(this)
+        val wakeWanted = p.getBoolean(KEY_ENABLED, false) && isConfigured(this)
+        val recordWanted = p.getBoolean(KEY_RECORD_ENABLED, false)
+        if (!wakeWanted && !recordWanted) {
             stopEverything()
             return START_NOT_STICKY
         }
@@ -237,26 +263,56 @@ class WakeWordService : Service() {
             fail("Exa does not have microphone permission.")
             return
         }
-        val kws = try {
-            loadSpotter()
-        } catch (e: Throwable) {
-            Log.w(TAG, "Could not load the keyword spotter", e)
-            fail("Could not load the wake word model: ${e.message}")
-            return
+        val p = prefs(this)
+        val wakeWanted = p.getBoolean(KEY_ENABLED, false) && isConfigured(this)
+        val recordWanted = p.getBoolean(KEY_RECORD_ENABLED, false)
+        val kws = if (wakeWanted) {
+            try {
+                loadSpotter()
+            } catch (e: Throwable) {
+                Log.w(TAG, "Could not load the keyword spotter", e)
+                if (!recordWanted) {
+                    fail("Could not load the wake word model: ${e.message}")
+                    return
+                }
+                p.edit()
+                    .putString(KEY_LAST_ERROR, "Could not load the wake word model: ${e.message}")
+                    .apply()
+                null
+            }
+        } else {
+            null
         }
-        val keywords = prefs(this).getString(KEY_KEYWORDS, null)
-            ?.takeIf { it.isNotBlank() } ?: DEFAULT_KEYWORDS
-        val spotting = Spotting(kws, keywords)
-        if (!VoiceAudio.setStandby(this, spotting) { session -> onWakeWord(session) }) {
-            spotting.close()
-            fail("Could not open the microphone. It may be busy.")
-            return
+        val spotting = kws?.let {
+            Spotting(it, p.getString(KEY_KEYWORDS, null)
+                ?.takeIf { value -> value.isNotBlank() } ?: DEFAULT_KEYWORDS)
+        }
+        if (spotting != null) {
+            if (!VoiceAudio.setStandby(this, spotting) { session -> onWakeWord(session) }) {
+                spotting.close()
+                fail("Could not open the microphone. It may be busy.")
+                return
+            }
+            if (!VoiceAudio.setRecording(this, recordWanted)) {
+                // The wake phrase already has the microphone: keep that.
+                Log.w(TAG, "Recording unavailable; still listening for the phrase")
+            }
+        } else {
+            if (!recordWanted) {
+                fail("Could not load the wake word model.")
+                return
+            }
+            if (!VoiceAudio.setRecording(this, true)) {
+                fail("Could not open the microphone. It may be busy.")
+                return
+            }
+            VoiceAudio.setStandby(this, null, null)
         }
         detector = spotting
         detecting = true
         isListening = true
-        Log.i(TAG, "Listening for the wake word")
-        prefs(this).edit().remove(KEY_LAST_ERROR).apply()
+        Log.i(TAG, if (recordWanted) "Listening and recording" else "Listening for the wake word")
+        if (wakeWanted && spotting != null) p.edit().remove(KEY_LAST_ERROR).apply()
         updateNotification()
     }
 
@@ -314,6 +370,9 @@ class WakeWordService : Service() {
         detecting = false
         isListening = false
         VoiceAudio.setStandby(this, null, null)
+        // Also releases a configured conversation recorder so another
+        // recogniser or a paused assistant can own the microphone.
+        VoiceAudio.setRecording(this, false)
         detector?.close()
         detector = null
     }
@@ -387,14 +446,19 @@ class WakeWordService : Service() {
             manager?.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    "\"Hey Exa\" listening",
+                    "Exa microphone",
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
-                    description = "Shown while Exa listens for its wake word."
+                    description =
+                        "Shown while Exa listens for its wake word or records conversations."
                     setShowBadge(false)
                 },
             )
         }
+        val p = prefs(this)
+        val phrase = p.getString(KEY_PHRASE, null) ?: DEFAULT_PHRASE
+        val wakeOn = p.getBoolean(KEY_ENABLED, false) && isConfigured(this)
+        val recordOn = p.getBoolean(KEY_RECORD_ENABLED, false)
         val stop = PendingIntent.getService(
             this,
             1,
@@ -407,25 +471,61 @@ class WakeWordService : Service() {
             VoiceLauncher.sessionIntent(this, VoiceLauncher.MODE_LISTEN),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val phrase = prefs(this).getString(KEY_PHRASE, null) ?: DEFAULT_PHRASE
-        // In a conversation the microphone is transcribing, not spotting.
-        val isListening = isListening && VoiceAudio.activeSession == 0
-        return Notification.Builder(this, CHANNEL_ID)
+        val recordings = PendingIntent.getActivity(
+            this,
+            4,
+            VoiceLauncher.appIntent(this, "/recordings"),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stopRecording = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, WakeWordService::class.java).setAction(ACTION_STOP_RECORDING),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        // In an Exa conversation session the microphone is transcribing.
+        val listeningNow = isListening && VoiceAudio.activeSession == 0
+        val title = when {
+            !listeningNow && wakeOn -> "\"$phrase\" paused"
+            !listeningNow -> "Recording paused"
+            recordOn && wakeOn -> "Listening and recording"
+            recordOn -> "Recording conversations"
+            else -> "Listening for \"$phrase\""
+        }
+        val text = if (listeningNow) {
+            if (recordOn) {
+                "Conversations and calls are saved on this phone. Tap to review or stop."
+            } else {
+                "Detection runs on the phone; nothing is recorded."
+            }
+        } else {
+            p.getString(KEY_LAST_ERROR, null) ?: "Exa has the microphone right now."
+        }
+        val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(applicationInfo.icon)
-            .setContentTitle(
-                if (isListening) "Listening for \"$phrase\"" else "\"$phrase\" paused",
-            )
-            .setContentText(
-                if (isListening) "Detection runs on the phone; nothing is recorded."
-                else prefs(this).getString(KEY_LAST_ERROR, null)
-                    ?: "Exa has the microphone right now.",
-            )
+            .setContentTitle(title)
+            .setContentText(text)
             .setOngoing(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setContentIntent(talk)
-            .addAction(Notification.Action.Builder(null, "Talk now", talk).build())
-            .addAction(Notification.Action.Builder(null, "Stop listening", stop).build())
-            .build()
+            .setContentIntent(if (recordOn) recordings else talk)
+        if (wakeOn) {
+            builder.addAction(Notification.Action.Builder(null, "Talk now", talk).build())
+        }
+        if (recordOn) {
+            builder.addAction(
+                Notification.Action.Builder(null, "Stop recording", stopRecording).build(),
+            )
+        }
+        if (wakeOn) {
+            builder.addAction(
+                Notification.Action.Builder(
+                    null,
+                    if (recordOn) "Stop everything" else "Stop listening",
+                    stop,
+                ).build(),
+            )
+        }
+        return builder.build()
     }
 
     private fun updateNotification() {

@@ -39,8 +39,12 @@ import '../data/repositories/settings_repository.dart';
 import '../data/repositories/task_repository.dart';
 import '../data/repositories/tool_call_repository.dart';
 import '../data/repositories/transcript_repository.dart';
+import '../data/repositories/recording_repository.dart';
+import '../data/models/recording.dart';
 import '../data/models/transcript.dart';
 import '../features/transcribe/dictation_controller.dart';
+import '../features/transcribe/transcript_analysis.dart';
+import '../services/ai_client/ai_client.dart';
 import '../services/ai_client/claude_client.dart';
 import '../services/ai_client/deepseek_client.dart';
 import '../services/ai_client/local_endpoint_client.dart';
@@ -55,15 +59,21 @@ import '../services/mail/mail_service.dart';
 import '../services/messaging/message_ingest_service.dart';
 import '../services/messaging/shared_intake_service.dart';
 import '../services/notifications/notification_service.dart';
+import '../services/recordings/recording_followup_service.dart';
+import '../services/recordings/recording_ingest_service.dart';
+import '../services/recordings/recording_spool.dart';
 import '../services/transcription/audio_transcriber.dart';
+import '../services/transcription/parakeet_transcriber.dart';
 import '../services/push_watchdog/push_watchdog.dart';
 import '../device/device_owner_backend.dart';
 
 /// Overridden in main() with the opened database / initialized service.
 final appDatabaseProvider = Provider<AppDatabase>(
-    (ref) => throw UnimplementedError('overridden in main'));
+  (ref) => throw UnimplementedError('overridden in main'),
+);
 final notificationServiceProvider = Provider<NotificationService>(
-    (ref) => throw UnimplementedError('overridden in main'));
+  (ref) => throw UnimplementedError('overridden in main'),
+);
 
 /// Route to open at startup when the app was launched from a notification.
 final launchRouteProvider = Provider<String?>((ref) => null);
@@ -87,92 +97,152 @@ final assistantVisitTickProvider = StateProvider<int>((ref) => 0);
 /// alive and won't rebuild on revisit; data screens listen to their own
 /// index and invalidate their data provider so anything that changed while
 /// they were offstage (e.g. an event Exa added) shows up on return.
-final tabVisitTickProvider =
-    StateProvider.family<int, int>((ref, branchIndex) => 0);
+final tabVisitTickProvider = StateProvider.family<int, int>(
+  (ref, branchIndex) => 0,
+);
 
-final taskRepositoryProvider =
-    Provider((ref) => TaskRepository(ref.watch(appDatabaseProvider)));
-final reminderRepositoryProvider =
-    Provider((ref) => ReminderRepository(ref.watch(appDatabaseProvider)));
-final scheduleRepositoryProvider =
-    Provider((ref) => ScheduleRepository(ref.watch(appDatabaseProvider)));
-final dayPlanRepositoryProvider =
-    Provider((ref) => DayPlanRepository(ref.watch(appDatabaseProvider)));
-final chatRepositoryProvider =
-    Provider((ref) => ChatRepository(ref.watch(appDatabaseProvider)));
-final toolCallRepositoryProvider =
-    Provider((ref) => ToolCallRepository(ref.watch(appDatabaseProvider)));
-final behaviorRepositoryProvider =
-    Provider((ref) => BehaviorRepository(ref.watch(appDatabaseProvider)));
+final taskRepositoryProvider = Provider(
+  (ref) => TaskRepository(ref.watch(appDatabaseProvider)),
+);
+final reminderRepositoryProvider = Provider(
+  (ref) => ReminderRepository(ref.watch(appDatabaseProvider)),
+);
+final scheduleRepositoryProvider = Provider(
+  (ref) => ScheduleRepository(ref.watch(appDatabaseProvider)),
+);
+final dayPlanRepositoryProvider = Provider(
+  (ref) => DayPlanRepository(ref.watch(appDatabaseProvider)),
+);
+final chatRepositoryProvider = Provider(
+  (ref) => ChatRepository(ref.watch(appDatabaseProvider)),
+);
+final toolCallRepositoryProvider = Provider(
+  (ref) => ToolCallRepository(ref.watch(appDatabaseProvider)),
+);
+final behaviorRepositoryProvider = Provider(
+  (ref) => BehaviorRepository(ref.watch(appDatabaseProvider)),
+);
 
 /// Operational log of problems that are deliberately swallowed in
 /// background code, surfaced on the Background reliability screen.
-final diagnosticsRepositoryProvider =
-    Provider((ref) => DiagnosticsRepository(ref.watch(appDatabaseProvider)));
+final diagnosticsRepositoryProvider = Provider(
+  (ref) => DiagnosticsRepository(ref.watch(appDatabaseProvider)),
+);
 
 /// Keeps Google Play services' push connection alive (Settings > Device
 /// control shows its last reading; the background tick runs it).
-final pushWatchdogProvider = Provider((ref) => PushWatchdog(
-      push: ref.watch(deviceControlProvider).push,
-      settings: ref.watch(settingsRepositoryProvider),
-      diagnostics: ref.watch(diagnosticsRepositoryProvider),
-      notifications: ref.watch(notificationServiceProvider),
-    ));
+final pushWatchdogProvider = Provider(
+  (ref) => PushWatchdog(
+    push: ref.watch(deviceControlProvider).push,
+    settings: ref.watch(settingsRepositoryProvider),
+    diagnostics: ref.watch(diagnosticsRepositoryProvider),
+    notifications: ref.watch(notificationServiceProvider),
+  ),
+);
 final dynamicScreenRepositoryProvider = Provider(
-    (ref) => DynamicScreenRepository(ref.watch(appDatabaseProvider)));
+  (ref) => DynamicScreenRepository(ref.watch(appDatabaseProvider)),
+);
 
 /// Agent-defined data collections and their records - what a built feature
 /// (notes, a tracker) stores and what its screens query.
 final userCollectionRepositoryProvider = Provider(
-    (ref) => UserCollectionRepository(ref.watch(appDatabaseProvider)));
+  (ref) => UserCollectionRepository(ref.watch(appDatabaseProvider)),
+);
 
 /// Dynamic screens the user (or Exa) has saved, surfaced as extra entries in
 /// the navigation menu. Invalidated when the Exa tab is revisited so newly
 /// saved screens appear without an app restart.
-final savedScreensProvider =
-    FutureProvider.autoDispose<List<DynamicScreen>>((ref) async {
+final savedScreensProvider = FutureProvider.autoDispose<List<DynamicScreen>>((
+  ref,
+) async {
   final all = await ref.watch(dynamicScreenRepositoryProvider).listAll();
   return all.where((screen) => screen.isSaved).toList();
 });
-final settingsRepositoryProvider =
-    Provider((ref) => SettingsRepository(ref.watch(appDatabaseProvider)));
-final attachmentRepositoryProvider =
-    Provider((ref) => AttachmentRepository(ref.watch(appDatabaseProvider)));
-final transcriptRepositoryProvider =
-    Provider((ref) => TranscriptRepository(ref.watch(appDatabaseProvider)));
+final settingsRepositoryProvider = Provider(
+  (ref) => SettingsRepository(ref.watch(appDatabaseProvider)),
+);
+final attachmentRepositoryProvider = Provider(
+  (ref) => AttachmentRepository(ref.watch(appDatabaseProvider)),
+);
+final transcriptRepositoryProvider = Provider(
+  (ref) => TranscriptRepository(ref.watch(appDatabaseProvider)),
+);
 
 /// Saved voice transcripts, newest-edited first. Invalidated after a save or
 /// delete so the Transcribe list reflects changes without an app restart.
 final transcriptsProvider = FutureProvider.autoDispose<List<Transcript>>(
-    (ref) => ref.watch(transcriptRepositoryProvider).list());
+  (ref) => ref.watch(transcriptRepositoryProvider).list(),
+);
+
+// ------------------------------------------------------------ recordings --
+
+/// Saved conversation/call recordings and captured voice notes. Invalidated
+/// after a sync, transcription, seen/notified change or delete.
+final recordingRepositoryProvider = Provider(
+  (ref) => RecordingRepository(ref.watch(appDatabaseProvider)),
+);
+
+final recordingsProvider = FutureProvider.autoDispose<List<Recording>>(
+  (ref) => ref.watch(recordingRepositoryProvider).list(),
+);
+
+final recordingsUnseenCountProvider = FutureProvider.autoDispose<int>(
+  (ref) => ref.watch(recordingRepositoryProvider).unseenCount(),
+);
+
+final recordingSpoolReaderProvider = Provider(
+  (ref) =>
+      RecordingSpoolReader(settings: ref.watch(settingsRepositoryProvider)),
+);
+
+/// Drains native recording announcements and imports captured chat voice
+/// notes.
+final recordingIngestServiceProvider = Provider((ref) {
+  return RecordingIngestService(
+    recordings: ref.watch(recordingRepositoryProvider),
+    spool: ref.watch(recordingSpoolReaderProvider),
+    settings: ref.watch(settingsRepositoryProvider),
+    media: ref.watch(inboundMediaRepositoryProvider),
+    messages: ref.watch(inboundMessageRepositoryProvider),
+  );
+});
 
 /// Per-screen continuous-dictation controller. autoDispose releases the
 /// microphone as soon as the Transcribe editor is popped.
 final dictationControllerProvider =
     StateNotifierProvider.autoDispose<DictationController, DictationState>(
-        (ref) => DictationController());
+      (ref) => DictationController(),
+    );
 
-final jobRepositoryProvider =
-    Provider((ref) => JobRepository(ref.watch(appDatabaseProvider)));
+final jobRepositoryProvider = Provider(
+  (ref) => JobRepository(ref.watch(appDatabaseProvider)),
+);
 
 /// Reads (and reverses) the chain behind every record the agent created.
-final provenanceRepositoryProvider =
-    Provider((ref) => ProvenanceRepository(ref.watch(appDatabaseProvider)));
+final provenanceRepositoryProvider = Provider(
+  (ref) => ProvenanceRepository(ref.watch(appDatabaseProvider)),
+);
 final browserContextRepositoryProvider = Provider(
-    (ref) => BrowserContextRepository(ref.watch(appDatabaseProvider)));
+  (ref) => BrowserContextRepository(ref.watch(appDatabaseProvider)),
+);
+
 /// Connected business systems (ERP, CRM). One instance, shared by the
 /// settings screens and the tool registry.
 final apiConnectionRepositoryProvider = Provider(
-    (ref) => ApiConnectionRepository(ref.watch(appDatabaseProvider)));
+  (ref) => ApiConnectionRepository(ref.watch(appDatabaseProvider)),
+);
 
 /// Calls connected systems' APIs and downloads their specs.
 final apiConnectorProvider = Provider((ref) => ApiConnector());
 final connectedAccountRepositoryProvider = Provider(
-    (ref) => ConnectedAccountRepository(ref.watch(appDatabaseProvider)));
-final auditRepositoryProvider =
-    Provider((ref) => AuditRepository(ref.watch(appDatabaseProvider)));
-final emailRepositoryProvider =
-    Provider((ref) => EmailRepository(ref.watch(appDatabaseProvider)));
+  (ref) => ConnectedAccountRepository(ref.watch(appDatabaseProvider)),
+);
+final auditRepositoryProvider = Provider(
+  (ref) => AuditRepository(ref.watch(appDatabaseProvider)),
+);
+final emailRepositoryProvider = Provider(
+  (ref) => EmailRepository(ref.watch(appDatabaseProvider)),
+);
 
 // ------------------------------------------------------- chat messages --
 
@@ -196,49 +266,109 @@ final messageIngestServiceProvider = Provider(
     messages: ref.watch(inboundMessageRepositoryProvider),
     media: ref.watch(inboundMediaRepositoryProvider),
     settings: ref.watch(settingsRepositoryProvider),
-    audioTranscriber: ref.watch(audioTranscriberProvider),
+    audioTranscriber: ref.watch(recordingAudioTranscriberProvider),
   ),
 );
 
 /// Routes a shared message / email / chat export to the right inbox.
 /// OpenAI's hosted audio transcription endpoint, sharing the one saved key
 /// with chat. Whether a key exists is checked when a pass runs, not here.
-final audioTranscriberProvider = Provider((ref) => OpenAiAudioTranscriber(
-      settings: ref.watch(settingsRepositoryProvider),
-    ));
+final audioTranscriberProvider = Provider<AudioTranscriber>(
+  (ref) =>
+      OpenAiAudioTranscriber(settings: ref.watch(settingsRepositoryProvider)),
+);
 
-final sharedIntakeServiceProvider = Provider((ref) => SharedIntakeService(
-      messages: ref.watch(inboundMessageRepositoryProvider),
-      emails: ref.watch(emailRepositoryProvider),
-      ingest: ref.watch(messageIngestServiceProvider),
-    ));
+/// Saved recordings transcribe on-device with bundled Parakeet first, then
+/// fall back to the configured local transcription server when one is set.
+final recordingAudioTranscriberProvider = Provider<AudioTranscriber>((ref) {
+  final settings = ref.watch(settingsRepositoryProvider);
+  return FallbackAudioTranscriber(
+    primary: ParakeetAudioTranscriber(),
+    fallback: OpenAiAudioTranscriber(settings: settings),
+  );
+});
+
+/// After recordings land, transcribes them automatically and queues task
+/// candidates as approvals. Never creates a task without approval.
+final recordingFollowupServiceProvider = Provider((ref) {
+  return RecordingFollowupService(
+    recordings: ref.watch(recordingRepositoryProvider),
+    transcriber: ref.watch(recordingAudioTranscriberProvider),
+    approvals: ref.watch(approvalRepositoryProvider),
+    settings: ref.watch(settingsRepositoryProvider),
+    media: ref.watch(inboundMediaRepositoryProvider),
+    extractTasks: (recording) =>
+        _extractRecordingTasksFromProvider(ref, recording),
+  );
+});
+
+Future<List<ExtractedTask>?> _extractRecordingTasksFromProvider(
+  Ref ref,
+  Recording recording,
+) async {
+  final AiSession session;
+  try {
+    session = await openAiSessionFromProvider(ref);
+  } on AiException {
+    // No API key/provider yet: automatic extraction stays queued and tries
+    // again when settings change, rather than recording a failure.
+    throw const RecordingTaskExtractionUnavailable();
+  }
+  try {
+    return await extractTasksFromTranscript(
+      client: session.client,
+      model: session.model,
+      apiKey: session.apiKey,
+      transcript: recording.transcriptText ?? '',
+    );
+  } finally {
+    session.owned?.dispose();
+  }
+}
+
+final sharedIntakeServiceProvider = Provider(
+  (ref) => SharedIntakeService(
+    messages: ref.watch(inboundMessageRepositoryProvider),
+    emails: ref.watch(emailRepositoryProvider),
+    ingest: ref.watch(messageIngestServiceProvider),
+  ),
+);
 
 /// Chats with captured messages, most recent first.
 final conversationsProvider =
     FutureProvider.autoDispose<List<ConversationSummary>>(
-        (ref) => ref.watch(inboundMessageRepositoryProvider).conversations());
+      (ref) => ref.watch(inboundMessageRepositoryProvider).conversations(),
+    );
 final browserBridgeProvider = Provider((ref) => BrowserBridge());
 final fileServiceProvider = Provider((ref) => FileService());
 final mailAccountRepositoryProvider = Provider(
-    (ref) => MailAccountRepository(ref.watch(appDatabaseProvider)));
+  (ref) => MailAccountRepository(ref.watch(appDatabaseProvider)),
+);
 final gmailAuthServiceProvider = Provider((ref) => GmailAuthService());
-final mailServiceProvider = Provider((ref) => MailService(
-      accounts: ref.watch(mailAccountRepositoryProvider),
-      emails: ref.watch(emailRepositoryProvider),
-      gmailAuth: ref.watch(gmailAuthServiceProvider),
-    ));
-final deviceCalendarServiceProvider = Provider((ref) =>
-    DeviceCalendarService(
-        schedule: ref.watch(scheduleRepositoryProvider),
-        tasks: ref.watch(taskRepositoryProvider)));
+final mailServiceProvider = Provider(
+  (ref) => MailService(
+    accounts: ref.watch(mailAccountRepositoryProvider),
+    emails: ref.watch(emailRepositoryProvider),
+    gmailAuth: ref.watch(gmailAuthServiceProvider),
+  ),
+);
+final deviceCalendarServiceProvider = Provider(
+  (ref) => DeviceCalendarService(
+    schedule: ref.watch(scheduleRepositoryProvider),
+    tasks: ref.watch(taskRepositoryProvider),
+  ),
+);
 final pendingCalendarRepositoryProvider = Provider(
-    (ref) => PendingCalendarRepository(ref.watch(appDatabaseProvider)));
-final calendarSyncServiceProvider = Provider((ref) => CalendarSyncService(
-      deviceCalendar: ref.watch(deviceCalendarServiceProvider),
-      schedule: ref.watch(scheduleRepositoryProvider),
-      tasks: ref.watch(taskRepositoryProvider),
-      settings: ref.watch(settingsRepositoryProvider),
-    ));
+  (ref) => PendingCalendarRepository(ref.watch(appDatabaseProvider)),
+);
+final calendarSyncServiceProvider = Provider(
+  (ref) => CalendarSyncService(
+    deviceCalendar: ref.watch(deviceCalendarServiceProvider),
+    schedule: ref.watch(scheduleRepositoryProvider),
+    tasks: ref.watch(taskRepositoryProvider),
+    settings: ref.watch(settingsRepositoryProvider),
+  ),
+);
 
 final claudeClientProvider = Provider((ref) {
   final client = ClaudeClient();
@@ -273,110 +403,127 @@ final onDeviceClientProvider = Provider((ref) {
 // Explicit types on this provider trio: the lazy orchestratorFactory makes
 // them mutually referential (orchestrator -> registry -> jobRunner ->
 // orchestrator), which is fine at runtime but defeats type inference.
-final Provider<JobRunner> jobRunnerProvider = Provider((ref) => JobRunner(
-      database: ref.watch(appDatabaseProvider),
-      notifications: ref.watch(notificationServiceProvider),
-      claudeClient: ref.watch(claudeClientProvider),
-      // Lazy (read, not watch): the orchestrator depends on the tool
-      // registry, which depends on this JobRunner - resolving it at job
-      // time breaks the construction cycle.
-      orchestratorFactory: () => ref.read(agentOrchestratorProvider),
-    ));
+final Provider<JobRunner> jobRunnerProvider = Provider(
+  (ref) => JobRunner(
+    database: ref.watch(appDatabaseProvider),
+    notifications: ref.watch(notificationServiceProvider),
+    claudeClient: ref.watch(claudeClientProvider),
+    // Lazy (read, not watch): the orchestrator depends on the tool
+    // registry, which depends on this JobRunner - resolving it at job
+    // time breaks the construction cycle.
+    orchestratorFactory: () => ref.read(agentOrchestratorProvider),
+  ),
+);
 
 final idempotencyRepositoryProvider = Provider(
-    (ref) => IdempotencyRepository(ref.watch(appDatabaseProvider)));
+  (ref) => IdempotencyRepository(ref.watch(appDatabaseProvider)),
+);
 
 /// Memory store, exposed separately so the Settings > Memory screen can
 /// review and delete memories.
-final memoryRepositoryProvider =
-    Provider((ref) => MemoryRepository(ref.watch(appDatabaseProvider)));
+final memoryRepositoryProvider = Provider(
+  (ref) => MemoryRepository(ref.watch(appDatabaseProvider)),
+);
 
-final Provider<ToolRegistry> toolRegistryProvider =
-    Provider((ref) => ToolRegistry(
-      tasks: ref.watch(taskRepositoryProvider),
-      reminders: ref.watch(reminderRepositoryProvider),
-      schedule: ref.watch(scheduleRepositoryProvider),
-      behaviors: ref.watch(behaviorRepositoryProvider),
-      screens: ref.watch(dynamicScreenRepositoryProvider),
-      toolCalls: ref.watch(toolCallRepositoryProvider),
-      notifications: ref.watch(notificationServiceProvider),
-      database: ref.watch(appDatabaseProvider),
-      jobs: ref.watch(jobRepositoryProvider),
-      jobRunner: ref.watch(jobRunnerProvider),
-      browserContext: ref.watch(browserContextRepositoryProvider),
-      emails: ref.watch(emailRepositoryProvider),
-      browserBridge: ref.watch(browserBridgeProvider),
-      mailAccounts: ref.watch(mailAccountRepositoryProvider),
-      mail: ref.watch(mailServiceProvider),
-      deviceCalendar: ref.watch(deviceCalendarServiceProvider),
-      pendingCalendar: ref.watch(pendingCalendarRepositoryProvider),
-      calendarSync: ref.watch(calendarSyncServiceProvider),
-      attachments: ref.watch(attachmentRepositoryProvider),
-      chatMessages: ref.watch(inboundMessageRepositoryProvider),
-      messageIngest: ref.watch(messageIngestServiceProvider),
-      idempotency: ref.watch(idempotencyRepositoryProvider),
-      apiConnections: ref.watch(apiConnectionRepositoryProvider),
-      apiConnector: ref.watch(apiConnectorProvider),
-      isPermissionEnabled:
-          ref.watch(settingsRepositoryProvider).isPermissionEnabled,
-    ));
+final Provider<ToolRegistry> toolRegistryProvider = Provider(
+  (ref) => ToolRegistry(
+    tasks: ref.watch(taskRepositoryProvider),
+    reminders: ref.watch(reminderRepositoryProvider),
+    schedule: ref.watch(scheduleRepositoryProvider),
+    behaviors: ref.watch(behaviorRepositoryProvider),
+    screens: ref.watch(dynamicScreenRepositoryProvider),
+    toolCalls: ref.watch(toolCallRepositoryProvider),
+    notifications: ref.watch(notificationServiceProvider),
+    database: ref.watch(appDatabaseProvider),
+    jobs: ref.watch(jobRepositoryProvider),
+    jobRunner: ref.watch(jobRunnerProvider),
+    browserContext: ref.watch(browserContextRepositoryProvider),
+    emails: ref.watch(emailRepositoryProvider),
+    browserBridge: ref.watch(browserBridgeProvider),
+    mailAccounts: ref.watch(mailAccountRepositoryProvider),
+    mail: ref.watch(mailServiceProvider),
+    deviceCalendar: ref.watch(deviceCalendarServiceProvider),
+    pendingCalendar: ref.watch(pendingCalendarRepositoryProvider),
+    calendarSync: ref.watch(calendarSyncServiceProvider),
+    attachments: ref.watch(attachmentRepositoryProvider),
+    chatMessages: ref.watch(inboundMessageRepositoryProvider),
+    messageIngest: ref.watch(messageIngestServiceProvider),
+    idempotency: ref.watch(idempotencyRepositoryProvider),
+    apiConnections: ref.watch(apiConnectionRepositoryProvider),
+    apiConnector: ref.watch(apiConnectorProvider),
+    isPermissionEnabled: ref
+        .watch(settingsRepositoryProvider)
+        .isPermissionEnabled,
+  ),
+);
 
 /// The intelligence layer bundle (entity graph, memory, skills, contracts,
 /// replay) wired over the app database and tool registry.
-final agentIntelligenceProvider = Provider((ref) => AgentIntelligence.standard(
-      database: ref.watch(appDatabaseProvider),
-      registry: ref.watch(toolRegistryProvider),
-    ));
+final agentIntelligenceProvider = Provider(
+  (ref) => AgentIntelligence.standard(
+    database: ref.watch(appDatabaseProvider),
+    registry: ref.watch(toolRegistryProvider),
+  ),
+);
 
-final Provider<AgentOrchestrator> agentOrchestratorProvider =
-    Provider((ref) => AgentOrchestrator(
-      client: ref.watch(claudeClientProvider),
-      deepSeekClient: ref.watch(deepSeekClientProvider),
-      localClient: ref.watch(localEndpointClientProvider),
-      onDeviceClient: ref.watch(onDeviceClientProvider),
-      registry: ref.watch(toolRegistryProvider),
-      chat: ref.watch(chatRepositoryProvider),
-      behaviors: ref.watch(behaviorRepositoryProvider),
+final Provider<AgentOrchestrator> agentOrchestratorProvider = Provider(
+  (ref) => AgentOrchestrator(
+    client: ref.watch(claudeClientProvider),
+    deepSeekClient: ref.watch(deepSeekClientProvider),
+    localClient: ref.watch(localEndpointClientProvider),
+    onDeviceClient: ref.watch(onDeviceClientProvider),
+    registry: ref.watch(toolRegistryProvider),
+    chat: ref.watch(chatRepositoryProvider),
+    behaviors: ref.watch(behaviorRepositoryProvider),
+    settings: ref.watch(settingsRepositoryProvider),
+    fileService: ref.watch(fileServiceProvider),
+    // Same transcriber the chat-sync pass uses, so a voice note the user
+    // attaches in chat and one captured from WhatsApp are heard by the one
+    // endpoint they configured.
+    audioTranscriber: ref.watch(audioTranscriberProvider),
+    intelligence: ref.watch(agentIntelligenceProvider),
+    // Chat turns only: the fast decision model's tool-group pick beside
+    // the main router (does nothing until one is set up in Settings).
+    fastRouter: FastRouter(
       settings: ref.watch(settingsRepositoryProvider),
-      fileService: ref.watch(fileServiceProvider),
-      // Same transcriber the chat-sync pass uses, so a voice note the user
-      // attaches in chat and one captured from WhatsApp are heard by the one
-      // endpoint they configured.
-      audioTranscriber: ref.watch(audioTranscriberProvider),
-      intelligence: ref.watch(agentIntelligenceProvider),
-      // Chat turns only: the fast decision model's tool-group pick beside
-      // the main router (does nothing until one is set up in Settings).
-      fastRouter: FastRouter(
-        settings: ref.watch(settingsRepositoryProvider),
-        database: ref.watch(appDatabaseProvider),
-      ),
-    ));
+      database: ref.watch(appDatabaseProvider),
+    ),
+  ),
+);
 
 // ---------------------------------------------------------------------------
 // The proactive layer: what Exa notices, concludes and wants to do.
 
-final approvalRepositoryProvider =
-    Provider((ref) => ApprovalRepository(ref.watch(appDatabaseProvider)));
-final insightRepositoryProvider =
-    Provider((ref) => InsightRepository(ref.watch(appDatabaseProvider)));
-final brainSignalRepositoryProvider =
-    Provider((ref) => BrainSignalRepository(ref.watch(appDatabaseProvider)));
-final apiWatchRepositoryProvider =
-    Provider((ref) => ApiWatchRepository(ref.watch(appDatabaseProvider)));
+final approvalRepositoryProvider = Provider(
+  (ref) => ApprovalRepository(ref.watch(appDatabaseProvider)),
+);
+final insightRepositoryProvider = Provider(
+  (ref) => InsightRepository(ref.watch(appDatabaseProvider)),
+);
+final brainSignalRepositoryProvider = Provider(
+  (ref) => BrainSignalRepository(ref.watch(appDatabaseProvider)),
+);
+final apiWatchRepositoryProvider = Provider(
+  (ref) => ApiWatchRepository(ref.watch(appDatabaseProvider)),
+);
 
 /// Runs what the user approves, through the same tool registry chat uses.
-final approvalExecutorProvider = Provider((ref) => ApprovalExecutor(
-      registry: ref.watch(toolRegistryProvider),
-      approvals: ref.watch(approvalRepositoryProvider),
-      signals: ref.watch(brainSignalRepositoryProvider),
-      insights: ref.watch(insightRepositoryProvider),
-      settings: ref.watch(settingsRepositoryProvider),
-    ));
+final approvalExecutorProvider = Provider(
+  (ref) => ApprovalExecutor(
+    registry: ref.watch(toolRegistryProvider),
+    approvals: ref.watch(approvalRepositoryProvider),
+    signals: ref.watch(brainSignalRepositoryProvider),
+    insights: ref.watch(insightRepositoryProvider),
+    settings: ref.watch(settingsRepositoryProvider),
+  ),
+);
 
 /// "Think now", run in the app's own isolate with the app's orchestrator.
-final brainPassProvider = Provider((ref) => BrainPass(
-      database: ref.watch(appDatabaseProvider),
-      notifications: ref.watch(notificationServiceProvider),
-      orchestratorFactory: () => ref.read(agentOrchestratorProvider),
-      connector: ref.watch(apiConnectorProvider),
-    ));
+final brainPassProvider = Provider(
+  (ref) => BrainPass(
+    database: ref.watch(appDatabaseProvider),
+    notifications: ref.watch(notificationServiceProvider),
+    orchestratorFactory: () => ref.read(agentOrchestratorProvider),
+    connector: ref.watch(apiConnectorProvider),
+  ),
+);

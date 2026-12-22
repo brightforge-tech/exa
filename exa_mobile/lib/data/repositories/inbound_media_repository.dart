@@ -157,6 +157,43 @@ class InboundMediaRepository {
   /// while the oldest sits out — and re-offers must present a stable order,
   /// or a row starves at the tail of a changing sort. [limit] is the pass's
   /// per-run slice; `id` breaks same-timestamp ties so two runs agree.
+  /// Audio rows after the `(created_at, id)` keyset cursor, oldest first.
+  ///
+  /// Unlike [pendingTranscriptions] this includes every audio row regardless
+  /// of transcript status: the recordings library imports each voice note
+  /// once (the unique origin_ref absorbs duplicates) and copies an already
+  /// available transcript onto it when the background pass won beforehand.
+  Future<List<InboundMedia>> audioAfter({
+    String? afterCreatedAt,
+    String? afterId,
+    int limit = 25,
+  }) async {
+    final List<Map<String, Object?>> rows;
+    if (afterCreatedAt == null) {
+      rows = await _database.db.query(
+        'inbound_media',
+        where: 'kind = ?',
+        whereArgs: [InboundMedia.kindAudio],
+        orderBy: 'created_at ASC, id ASC',
+        limit: limit,
+      );
+    } else {
+      rows = await _database.db.rawQuery(
+        'SELECT * FROM inbound_media WHERE kind = ? '
+        'AND (created_at > ? OR (created_at = ? AND id > ?)) '
+        'ORDER BY created_at ASC, id ASC LIMIT ?',
+        [
+          InboundMedia.kindAudio,
+          afterCreatedAt,
+          afterCreatedAt,
+          afterId ?? '',
+          limit,
+        ],
+      );
+    }
+    return rows.map(InboundMedia.fromRow).toList();
+  }
+
   Future<List<InboundMedia>> pendingTranscriptions({
     int limit = 3,
     int maxAttempts = 3,

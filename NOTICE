@@ -36,7 +36,12 @@ The licence text of every bundled package can be viewed inside the app.
   pinned to a release and SHA-256, and included in Exa builds; neither is
   stored in this repository. https://github.com/k2-fsa/sherpa-onnx
 
-Apart from that wake-phrase model, on-device AI models are NOT included in
+- Nemotron Speech Streaming EN 0.6B (NVIDIA), converted for sherpa-onnx.
+  Licensed by NVIDIA Corporation under the NVIDIA Open Model License.
+  Transcribes speech on the phone; downloaded and included by the same build.
+  https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b
+
+Apart from those speech models, on-device AI models are NOT included in
 this repository or in Exa builds. They are downloaded by the user, and are
 subject to their own terms:
 
