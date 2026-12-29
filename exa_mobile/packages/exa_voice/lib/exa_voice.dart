@@ -117,6 +117,51 @@ class VoiceStatus {
   static const unavailable = VoiceStatus({});
 }
 
+/// A microphone Exa can listen through. [kind] is speaker, phone, bluetooth,
+/// wired or usb; one that is not [connected] is remembered for its return.
+class Microphone {
+  const Microphone({
+    required this.id,
+    required this.kind,
+    required this.label,
+    required this.connected,
+  });
+
+  final String id;
+  final String kind;
+  final String label;
+  final bool connected;
+}
+
+/// The microphones on offer, the user's [choice], and the one Android is
+/// really recording from ([active], null while the microphone is closed).
+class Microphones {
+  const Microphones({required this.choice, required this.options, this.active});
+
+  final String choice;
+  final List<Microphone> options;
+  final String? active;
+
+  static Microphones? fromMap(Object? raw) {
+    if (raw is! Map) return null;
+    final options = raw['options'];
+    return Microphones(
+      choice: raw['choice'] as String? ?? 'speaker',
+      active: raw['active'] as String?,
+      options: [
+        if (options is List)
+          for (final o in options.whereType<Map>())
+            Microphone(
+              id: o['id'] as String? ?? '',
+              kind: o['kind'] as String? ?? '',
+              label: o['label'] as String? ?? '',
+              connected: o['connected'] == true,
+            ),
+      ],
+    );
+  }
+}
+
 /// Dart side of `com.brightforge.exa/voice`. Every call is best-effort:
 /// off Android (tests, desktop) it reports "unavailable" instead of
 /// throwing, because a follow-up that cannot be voiced must never cost the
@@ -167,7 +212,15 @@ class ExaVoice {
 
   Future<bool> isLocked() async => await _call<bool>('isLocked') ?? false;
 
-  /// Keeps the phone on the speakerphone audio route while an app
+  /// Null off Android.
+  Future<Microphones?> microphones() async =>
+      Microphones.fromMap(await _call<Object?>('microphones'));
+
+  /// Every Exa audio feature follows, including one already listening.
+  Future<Microphones?> setMicrophone(String id) async =>
+      Microphones.fromMap(await _call<Object?>('setMicrophone', {'id': id}));
+
+  /// Keeps the phone on the chosen microphone's audio route while an app
   /// speech-recognition feature (speech_to_text) is listening. Balanced
   /// calls share one native route request; off Android this is a no-op.
   Future<void> beginSpeakerAudio() async {

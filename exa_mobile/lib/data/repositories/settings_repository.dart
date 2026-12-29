@@ -418,6 +418,18 @@ class SettingsRepository {
   Future<void> setFullReplayTracesEnabled(bool enabled) =>
       setValue(fullReplayTracesKey, enabled ? 'true' : 'false');
 
+  // ------------------------------------------------------------------- voice --
+
+  static const spokenProgressKey = 'voice.spoken_progress';
+
+  /// Whether Exa says what it is doing ("Checking your schedule.") while a
+  /// spoken request takes a moment. On unless the user turned it off.
+  Future<bool> spokenProgressEnabled() async =>
+      await getValue(spokenProgressKey) != 'false';
+
+  Future<void> setSpokenProgressEnabled(bool enabled) =>
+      setValue(spokenProgressKey, enabled ? 'true' : 'false');
+
   // -------------------------------------------------------------- recordings --
 
   static const recordingsEnabledKey = 'recordings.enabled';

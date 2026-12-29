@@ -10,6 +10,7 @@ import '../../services/voice/wake_phrase.dart';
 import '../../shared/providers.dart';
 import '../../shared/theme/exa_theme.dart';
 import '../assistant/today_panel.dart';
+import 'microphone_picker.dart';
 import 'pending_approvals_screen.dart';
 import 'speech_profile_screen.dart';
 import 'wake_training_dialog.dart';
@@ -32,6 +33,7 @@ class _VoiceSettingsScreenState extends ConsumerState<VoiceSettingsScreen>
   VoiceStatus _status = VoiceStatus.unavailable;
   bool _notify = true;
   bool _announce = false;
+  bool _spokenProgress = true;
   bool _recordingsEnabled = false;
   bool _quietNow = false;
   ({DateTime at, String outcome, String title})? _lastAnnouncement;
@@ -91,6 +93,7 @@ class _VoiceSettingsScreenState extends ConsumerState<VoiceSettingsScreen>
     final notify = await _announcer.notifyEnabled();
     final announce = await _announcer.announceEnabled();
     final last = await _announcer.lastAnnouncement();
+    final spokenProgress = await settings.spokenProgressEnabled();
     var quiet = false;
     try {
       quiet = await ref.read(notificationServiceProvider).isQuietNow();
@@ -100,6 +103,7 @@ class _VoiceSettingsScreenState extends ConsumerState<VoiceSettingsScreen>
       _status = status;
       _notify = notify;
       _announce = announce;
+      _spokenProgress = spokenProgress;
       _recordingsEnabled = recordingsEnabled;
       _lastAnnouncement = last;
       _quietNow = quiet;
@@ -322,6 +326,8 @@ class _VoiceSettingsScreenState extends ConsumerState<VoiceSettingsScreen>
               ],
             ),
           ),
+          heading('Microphone'),
+          const MicrophonePicker(),
           heading('Wake phrase'),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -544,6 +550,20 @@ class _VoiceSettingsScreenState extends ConsumerState<VoiceSettingsScreen>
             onTap: _testAnnouncement,
           ),
           heading('Conversation'),
+          SwitchListTile(
+            title: const Text('Say what it is doing'),
+            subtitle: const Text(
+              'When a spoken request takes a moment, Exa says a short line '
+              'such as "Checking your schedule." Off shows it on screen only.',
+            ),
+            value: _spokenProgress,
+            onChanged: (on) async {
+              setState(() => _spokenProgress = on);
+              await ref
+                  .read(settingsRepositoryProvider)
+                  .setSpokenProgressEnabled(on);
+            },
+          ),
           ListTile(
             leading: const Icon(Icons.hearing),
             title: const Text('Speech recognition'),

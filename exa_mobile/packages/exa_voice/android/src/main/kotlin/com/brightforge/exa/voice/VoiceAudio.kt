@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -37,8 +38,8 @@ import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
  * and, while the recogniser loads, a queue capped at [MAX_QUEUED]. Both are
  * dropped when the session ends.
  *
- * Every capture path uses the speakerphone communication route
- * ([SpeakerAudio]): VOICE_COMMUNICATION with the loudspeaker selected, so the
+ * Every capture path uses the microphone the user chose ([Microphones]). By
+ * default that is the speakerphone communication route ([SpeakerAudio]): VOICE_COMMUNICATION with the loudspeaker selected, so the
  * platform audio policy can choose the phone's far-field/back microphone
  * instead of the close-talk mic. While Exa speaks in a session the phone
  * also enters call-style communication mode ([enterCallAudio]), the setup in
@@ -122,6 +123,10 @@ object VoiceAudio {
 
     // ---------------------------------------------------------- call audio
     @Volatile var callAudio = false
+        private set
+
+    /** The microphone Android is really recording from, for the settings screen. */
+    @Volatile var routedInput: AudioDeviceInfo? = null
         private set
 
     val isStandbyListening: Boolean get() = capturing && session == 0 && standby != null
@@ -488,6 +493,27 @@ object VoiceAudio {
             }
         }
 
+        var pinnedId = 0
+        var blocks = 0
+
+        /** Follows the chosen microphone as it changes, connects or drops. */
+        fun followChoice() {
+            // A real call keeps its own microphone.
+            val wanted = if (source == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
+                Microphones.preferredInput(app)
+            } else {
+                null
+            }
+            val id = wanted?.id ?: 0
+            // A refused device is tried again on the next look.
+            if (id != pinnedId && record.setPreferredDevice(wanted)) pinnedId = id
+            val routed = record.routedDevice
+            if (routed != null && routed.id != routedInput?.id) {
+                Log.i(TAG, "Recording from input type ${routed.type}")
+            }
+            routedInput = routed
+        }
+
         /** Reopens the microphone when call audio starts or ends. */
         fun switchSource(wanted: Int) {
             setEffects(false)
@@ -500,11 +526,14 @@ object VoiceAudio {
             }
             if (next.audioSource == wanted) source = wanted
             record = next
+            pinnedId = 0
+            followChoice()
             record.startRecording()
             Log.i(TAG, "Microphone source ${if (source == MediaRecorder.AudioSource.VOICE_COMMUNICATION) "speakerphone" else "recognition"}")
         }
 
         try {
+            followChoice()
             record.startRecording()
             while (capturing) {
                 SpeakerAudio.refresh(app)
@@ -514,7 +543,15 @@ object VoiceAudio {
                     if (!capturing) break
                 }
                 val n = record.read(buffer, 0, buffer.size)
-                if (n <= 0) continue
+                if (n < 0) {
+                    // The input went away under us (a headset switched off).
+                    Log.w(TAG, "Microphone read failed ($n), reopening")
+                    Thread.sleep(200)
+                    switchSource(source)
+                    continue
+                }
+                if (++blocks % 10 == 0) followChoice()
+                if (n == 0) continue
                 val samples = FloatArray(n) { buffer[it] / 32768f }
                 val id = session
                 if (id != 0) {
@@ -599,6 +636,7 @@ object VoiceAudio {
             Log.w(TAG, "Capture stopped", e)
         } finally {
             capturing = false
+            routedInput = null
             recorder?.suspend()
             runCatching { record.stop() }
             record.release()

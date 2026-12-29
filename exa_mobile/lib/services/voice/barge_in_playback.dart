@@ -217,6 +217,16 @@ class BargeInPlayback {
     return count;
   }
 
+  /// Whether [word] is, or nearly is, one of the words of [spoken].
+  static bool isEchoWord(String word, String spoken) {
+    final heard = _spoken(word).replaceAll("'", '');
+    if (heard.isEmpty) return true;
+    final slack = heard.length < 3 ? 0 : (heard.length >= 7 ? 2 : 1);
+    return _spoken(spoken)
+        .split(' ')
+        .any((v) => _distance(heard, v.replaceAll("'", ''), slack) <= slack);
+  }
+
   /// Edit distance, giving up past [limit].
   static int _distance(String a, String b, int limit) {
     if ((a.length - b.length).abs() > limit) return limit + 1;
@@ -246,13 +256,15 @@ class BargeInPlayback {
   /// Speaks [text] and returns what interrupted it, or null when it played
   /// to the end or was cancelled. The caller owns the session and may also
   /// interrupt by tapping or exiting. A recogniser that fails to start
-  /// leaves ordinary playback and tapping intact.
+  /// leaves ordinary playback and tapping intact. [justSaid] is a line Exa
+  /// spoken right before this one, whose echo may still be arriving.
   Future<Interruption?> play(
     String text, {
     bool allowSchedule = true,
     bool announcement = false,
+    String? justSaid,
   }) async {
-    final spoken = SpeechOutput.forSpeech(text);
+    final spoken = [?justSaid, SpeechOutput.forSpeech(text)].join(' ');
     final stop = _stop = Completer<bool>();
     Interruption? latest;
     var interrupted = false;

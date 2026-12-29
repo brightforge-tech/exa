@@ -161,6 +161,15 @@ class ExaVoicePlugin :
                     }
                     result.success(prefs.getBoolean(VoiceAudio.LOCAL_PLACES, false))
                 }
+                "microphones" -> result.success(Microphones.describeAll(context))
+                "setMicrophone" -> {
+                    call.argument<String>("id")?.let {
+                        Microphones.choose(context, it)
+                        // An open microphone follows within a second.
+                        SpeakerAudio.refresh(context)
+                    }
+                    result.success(Microphones.describeAll(context))
+                }
                 "beginSpeakerAudio" -> {
                     SpeakerAudio.acquireSpeechRoute(context)
                     result.success(true)

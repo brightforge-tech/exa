@@ -1,4 +1,6 @@
 import 'package:exa_mobile/agent/security/capability_policy.dart';
+import 'package:exa_mobile/agent/services/tool_progress.dart';
+import 'package:exa_mobile/agent/services/tool_start.dart';
 import 'package:exa_mobile/agent/tools/tool_registry.dart';
 import 'package:exa_mobile/features/dynamic_ui/screen_schema.dart';
 import 'package:exa_mobile/data/database/app_database.dart';
@@ -87,6 +89,30 @@ void main() {
       ..sort();
     expect(unclassified, isEmpty,
         reason: 'add these to CapabilityGate.capabilities');
+  });
+
+  test('a tool is announced when it starts, never when it is refused',
+      () async {
+    final started = <String>[];
+    await ToolStart.run(started.add, () async {
+      await registry.execute('list_tasks', {});
+      expect(started, ['list_tasks']);
+      await registry.execute('no_such_tool', {});
+      await registry.execute('create_task', {});
+      await registry.execute('send_email', {},
+          capabilities:
+              const CapabilityContext(policy: CapabilityPolicy.lockScreen));
+      disabledPermissions.add(registry['list_reminders']!.permission);
+      await registry.execute('list_reminders', {});
+    });
+    expect(started, ['list_tasks']);
+  });
+
+  test('every registered tool has a progress line', () {
+    expect([
+      for (final tool in registry.all)
+        if (!ToolProgress.lines.containsKey(tool.name)) tool.name,
+    ], isEmpty);
   });
 
   test('every row-action tool is safe to put one tap away in a screen',

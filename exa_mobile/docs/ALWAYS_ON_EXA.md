@@ -78,6 +78,15 @@ leading “Hey Exa” and holds anything said before the session listens. The
 spotter fires only after a short pause following the phrase, and 250–400 ms
 into the next word. Pre-roll keeps that word.
 
+**Settings → Voice & recording → Microphone** picks the input for all of this:
+the speaker mic (default), the phone's own mic, or a connected Bluetooth, wired
+or USB one. [Microphones](../packages/exa_voice/android/src/main/kotlin/com/brightforge/exa/voice/Microphones.kt)
+holds the choice, and an open microphone follows it within a second. If a chosen
+headset drops, Exa uses the speaker mic until it returns. A Bluetooth mic
+carries Exa's voice too and keeps the headset in call mode while Exa listens.
+Real calls keep their own route. Android's own recogniser follows a headset
+choice, but picks its own mic when the phone mic is chosen.
+
 Recognition runs entirely on the phone, locked or unlocked, and audio stays
 in memory. The session holds the microphone as a lease. The app renews it
 every 20 seconds, and it lapses after a minute without renewal. Chat's
@@ -108,6 +117,19 @@ never words.
   request discards the preliminary reply. Commands never run speculatively.
   An invalid decision, a handoff or a timeout after 1.8 seconds sends the original
   turn through Exa's normal pipeline. Only Exa handles tools and approvals.
+- [SpokenProgress](../lib/services/voice/spoken_progress.dart) says what Exa
+  is doing while a request takes a moment: "Checking your schedule." Lines are
+  fixed sentences ([ToolProgress](../lib/agent/services/tool_progress.dart))
+  chosen by the tool that starts, never the model's reasoning, and hold no
+  personal data. `ToolRegistry.execute` sends the signal
+  ([ToolStart](../lib/agent/services/tool_start.dart)) after its approval and
+  permission checks, so every tool is covered and a refused action is never
+  announced. Nothing is said in the first 1.5 s; after that, at most three
+  lines per request. With no tool after 4 s Exa says "One moment."; after 8 s
+  of quiet, "Still working on it." The microphone stays open, and Exa's own
+  line is filtered out of what it hears. An answer waits up to 2.5 s for a
+  line to end. Settings > Voice & recording > Say what it is doing turns the
+  voice off and keeps the line on screen.
 - [Phonon](../lib/services/voice/phonon_playback.dart) receives spoken text,
   including potentially private results. Exa plays English 24 kHz PCM as
   it arrives. The session warms both HTTPS connections in parallel and

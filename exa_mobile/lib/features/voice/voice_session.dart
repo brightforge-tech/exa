@@ -9,6 +9,7 @@ import '../../agent/models/tool_execution_record.dart';
 import '../../agent/orchestrator/local_schedule.dart';
 import '../../agent/security/capability_policy.dart';
 import '../../agent/services/tool_labels.dart';
+import '../../agent/services/tool_start.dart';
 import '../../data/repositories/agent_activity_repository.dart';
 import '../../data/repositories/chat_repository.dart';
 import '../../services/ai_client/ai_client.dart';
@@ -16,6 +17,7 @@ import '../../services/voice/barge_in_playback.dart';
 import '../../services/voice/native_listening.dart';
 import '../../services/voice/speech_output.dart';
 import '../../services/voice/speech_profile.dart';
+import '../../services/voice/spoken_progress.dart';
 import '../../services/voice/utterance_listener.dart';
 import '../../services/voice/voice_preferences.dart';
 import '../../services/voice/voice_servers.dart';
@@ -74,6 +76,12 @@ WhileThinking speechWhileThinking(String said) {
   // the original request and works out which.
   return WhileThinking.amend;
 }
+
+/// Short things said over a progress line that must get through although
+/// they are too short to be told from an echo by their words alone.
+bool isWorkingCommand(String said) =>
+    speechWhileThinking(said) == WhileThinking.cancel ||
+    voiceSessionEnd.hasMatch(said.trim());
 
 /// The session's reading of a [FastRouter.speechQuestion] answer.
 WhileThinking? whileThinkingFrom(String? choice) => switch (choice) {
@@ -169,6 +177,14 @@ class VoiceSessionController extends ChangeNotifier {
   ActivityHandle? _activity;
   Timer? _renewMic;
   BargeInPlayback? _playback;
+
+  /// What Exa says it is doing while it works on the current request.
+  SpokenProgress? _progress;
+  bool _progressAloud = true;
+
+  /// "Checking your schedule." for the screen; null when there is nothing
+  /// more to say than "Thinking...".
+  String? get working => _progress?.status;
   bool get canCorrect => _schedule.canCorrect;
   bool get canCutIn => _playback != null;
 
@@ -231,6 +247,11 @@ class VoiceSessionController extends ChangeNotifier {
     locked = await voice.isLocked();
     _servers = await VoicePreferences.read();
     _profile = await SpeechProfile.read();
+    try {
+      _progressAloud = await orchestrator.settings.spokenProgressEnabled();
+    } catch (_) {
+      // Unreadable settings must not keep the session from starting.
+    }
     if (_ended) return;
     unawaited(_servers?.warmUp());
     // After "Hey Exa" this joins the transcription already running, which
@@ -242,7 +263,11 @@ class VoiceSessionController extends ChangeNotifier {
     }
     if (native != null) {
       _native = native;
-      _utterances = UtteranceListener(native);
+      _utterances = UtteranceListener(ProgressEchoFilter(
+        native,
+        audible: () => _progress?.audible,
+        isCommand: isWorkingCommand,
+      ));
       _playback = BargeInPlayback(native, speech);
       unawaited(native.failed.then((_) => _recognizerFailed()));
     } else {
@@ -410,7 +435,8 @@ class VoiceSessionController extends ChangeNotifier {
         next = thought.next;
         continue;
       }
-      next = await _speak(thought.reply!, allowSchedule: canCorrect);
+      next = await _speak(thought.reply!,
+          allowSchedule: canCorrect, justSaid: _progress?.audible);
     }
   }
 
@@ -463,7 +489,20 @@ class VoiceSessionController extends ChangeNotifier {
     // Cancelled when newer words replace this turn: its request stops on
     // the AI server at once, so the newer turn does not wait behind it.
     final cancel = AiCancelToken();
-    final run = AiCancelToken.run(cancel, () => orchestrator.run(
+    final progress = _progress = SpokenProgress(
+      aloud: _progressAloud,
+      speak: (line) {
+        _timing('progress', line);
+        return speech.speak(line);
+      },
+      stopSpeaking: speech.stop,
+      userTalking: () => _ended || partial.isNotEmpty,
+      onChanged: () {
+        if (!_ended) notifyListeners();
+      },
+    );
+    final run = AiCancelToken.run(cancel, () => ToolStart.run(
+        progress.toolStarted, () => orchestrator.run(
       text,
       scheduleSession: _schedule,
       voiceReply: _turn?.reply,
@@ -473,8 +512,10 @@ class VoiceSessionController extends ChangeNotifier {
         confirming = true;
         _utterances.cancel();
         try {
+          await progress.pause();
           return await _confirmAloud(tool, () => active && !_ended);
         } finally {
+          progress.resume();
           confirming = false;
           if (active && !_ended) _set(VoicePhase.thinking);
         }
@@ -483,13 +524,15 @@ class VoiceSessionController extends ChangeNotifier {
       // local changes only, everything else waits for an unlock.
       policy: locked ? CapabilityPolicy.lockScreen : null,
       userMeta: const {'source': 'voice'},
-    ));
+    )));
     var finished = false;
     AgentTurnResult? result;
     Object? failure;
     final done = run
         .timeout(giveUp)
         .then<void>((r) => result = r, onError: (Object e) => failure = e)
+        // The answer waits for the end of a line under way, still listening.
+        .then((_) => progress.finish())
         .whenComplete(() => finished = true);
     try {
       if (_native != null) {
@@ -504,6 +547,7 @@ class VoiceSessionController extends ChangeNotifier {
             finalSilence: const Duration(milliseconds: 500),
             onWords: (words) {
               partial = words;
+              progress.yieldFloor();
               notifyListeners();
             },
           );
@@ -537,11 +581,13 @@ class VoiceSessionController extends ChangeNotifier {
             case WhileThinking.cancel:
               active = false;
               cancel.cancel();
+              await progress.stop();
               lines.add(VoiceLine(true, said));
               return (reply: 'Okay.', next: null);
             case WhileThinking.amend:
               active = false;
               cancel.cancel();
+              await progress.stop();
               final doneSoFar = await _alreadyDone(done, () => result);
               return (
                 reply: null,
@@ -551,6 +597,7 @@ class VoiceSessionController extends ChangeNotifier {
             case WhileThinking.replace:
               active = false;
               cancel.cancel();
+              await progress.stop();
               final doneSoFar = await _alreadyDone(done, () => result);
               return (
                 reply: null,
@@ -601,6 +648,7 @@ class VoiceSessionController extends ChangeNotifier {
       return (reply: reply.isEmpty ? 'Done.' : reply, next: null);
     } finally {
       active = false;
+      await progress.stop();
     }
   }
 
@@ -655,7 +703,9 @@ class VoiceSessionController extends ChangeNotifier {
   /// Speaks with the microphone open and returns what the user said over
   /// it, if anything.
   Future<Interruption?> _speak(String text,
-      {bool allowSchedule = false, bool announcement = false}) async {
+      {bool allowSchedule = false,
+      bool announcement = false,
+      String? justSaid}) async {
     final playback = _playback;
     if (playback == null) {
       await _say(text);
@@ -666,7 +716,9 @@ class VoiceSessionController extends ChangeNotifier {
     _set(VoicePhase.speaking);
     _timing('speaking', '${text.length} chars');
     final cut = await playback.play(text,
-        allowSchedule: allowSchedule, announcement: announcement);
+        allowSchedule: allowSchedule,
+        announcement: announcement,
+        justSaid: justSaid);
     // Played out: the last words still in the recogniser are Exa's own.
     if (cut == null) _native?.discard();
     return cut;
@@ -736,6 +788,9 @@ class VoiceSessionController extends ChangeNotifier {
     if (phase == VoicePhase.speaking) {
       _playback?.cancel();
       await speech.stop();
+    } else {
+      // While it works, a tap silences the progress line, not the request.
+      _progress?.yieldFloor();
     }
   }
 
@@ -826,7 +881,7 @@ class _VoiceSessionScreenState extends State<VoiceSessionScreen> {
             : 'Talk any time to interrupt',
         VoicePhase.listening =>
           c.partial.isEmpty ? 'Listening...' : c.partial,
-        VoicePhase.thinking => 'Thinking...',
+        VoicePhase.thinking => c.working ?? 'Thinking...',
         VoicePhase.ended => c.problem ?? 'Goodbye',
       };
 

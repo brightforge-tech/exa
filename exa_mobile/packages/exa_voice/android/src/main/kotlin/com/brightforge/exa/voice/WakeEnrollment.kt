@@ -98,6 +98,9 @@ object WakeEnrollment {
             record = openRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
                 ?: openRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION)
             if (record == null) return null
+            // Learn the phrase through the microphone that will listen for it.
+            SpeakerAudio.awaitRoute(context)
+            Microphones.preferredInput(context)?.let { record.setPreferredDevice(it) }
             val total = SAMPLE_RATE * MAX_MS / 1000
             val out = FloatArray(total)
             val block = ShortArray(SAMPLE_RATE / 10)

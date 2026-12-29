@@ -6,10 +6,12 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 
 /**
- * Keeps Exa's microphones on the phone's speakerphone audio path.
+ * Keeps Exa on the audio route of the chosen microphone ([Microphones]): the
+ * phone's speakerphone path unless the user picked another one.
  *
  * Android picks the physical microphone inside its audio policy, not from
  * [MediaRecorder.AudioSource] alone: requesting the communication device
@@ -28,6 +30,8 @@ import android.util.Log
 object SpeakerAudio {
     private const val TAG = "ExaSpeakerAudio"
     private const val POLL_MS = 500L
+    /** A Bluetooth link takes a second or two; don't ask again meanwhile. */
+    private const val RETRY_MS = 5_000L
 
     private val lock = Any()
     private val main = Handler(Looper.getMainLooper())
@@ -38,6 +42,9 @@ object SpeakerAudio {
     private var ownCall = false
     /** Whether our communication-device/speakerphone request is applied. */
     private var applied = false
+    /** The device last requested, and when, on API 31+. */
+    private var requestedId = 0
+    private var requestedAt = 0L
     /** Pre-request flag, restored while a real call owns the legacy route. */
     private var legacyPrevious = false
     private var legacyHeldForCall = false
@@ -109,6 +116,18 @@ object SpeakerAudio {
         }
     }
 
+    /** Waits briefly for a chosen Bluetooth mic to connect. Not on the main thread. */
+    fun awaitRoute(context: Context) {
+        if (Build.VERSION.SDK_INT < 31) return
+        val audio = context.getSystemService(AudioManager::class.java) ?: return
+        val target = Microphones.communicationDevice(context, false) ?: return
+        val until = SystemClock.elapsedRealtime() + 2_000
+        while (SystemClock.elapsedRealtime() < until) {
+            if (runCatching { audio.communicationDevice?.id }.getOrNull() == target.id) return
+            Thread.sleep(50)
+        }
+    }
+
     /** True for a phone/VoIP call that is not Exa's own voice session. */
     fun isExternalCallActive(context: Context): Boolean = synchronized(lock) {
         remember(context)
@@ -136,23 +155,31 @@ object SpeakerAudio {
         val wanted = (captureUsers > 0 || speechUsers > 0 || ownCall) && !externalCall
         if (wanted) {
             if (Build.VERSION.SDK_INT >= 31) {
-                val speaker = try {
-                    audio.availableCommunicationDevices.firstOrNull {
-                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                    }
-                } catch (_: Exception) {
-                    null
-                } ?: return
+                val target = app?.let { Microphones.communicationDevice(it, ownCall) }
+                if (target == null) {
+                    releaseLocked(audio)
+                    return
+                }
                 val current = try {
                     audio.communicationDevice
                 } catch (_: Exception) {
                     null
                 }
-                if (applied && current?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return
+                val now = SystemClock.elapsedRealtime()
+                if (applied && target.id == requestedId) {
+                    if (current?.id == target.id) return
+                    if (target.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER &&
+                        now - requestedAt < RETRY_MS
+                    ) {
+                        return
+                    }
+                }
+                requestedId = target.id
+                requestedAt = now
                 applied = try {
-                    audio.setCommunicationDevice(speaker)
+                    audio.setCommunicationDevice(target)
                 } catch (e: Exception) {
-                    Log.w(TAG, "Could not select the loudspeaker", e)
+                    Log.w(TAG, "Could not select the audio device", e)
                     false
                 }
             } else {
@@ -194,6 +221,10 @@ object SpeakerAudio {
             }
             return
         }
+        releaseLocked(audio)
+    }
+
+    private fun releaseLocked(audio: AudioManager) {
         if (!applied) return
         try {
             if (Build.VERSION.SDK_INT >= 31) {

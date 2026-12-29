@@ -61,6 +61,7 @@ import '../security/capability_policy.dart';
 import '../security/content_trust.dart';
 import '../security/write_scope.dart';
 import '../services/duplicate_guard.dart';
+import '../services/tool_start.dart';
 import '../skills/workflow_grants.dart';
 import '../skills/workflow_skill_repository.dart';
 import 'agent_tool.dart';
@@ -524,6 +525,8 @@ class ToolRegistry {
       // network call (mail, browser snapshot, calendar) can never hang the
       // whole agent turn. Tools with their own tighter timeouts (mail) fire
       // first with a more specific message.
+      // Before [_executing]: a tool's first statement must read it unchanged.
+      ToolStart.notify(name);
       _executing = capabilities;
       final raw = await tool
           .execute(input)
