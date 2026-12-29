@@ -102,6 +102,7 @@ object AdminActions {
             "sdk" to Build.VERSION.SDK_INT,
             "manufacturer" to Build.MANUFACTURER,
             "model" to Build.MODEL,
+            "package" to pkg,
             "grants" to grants,
             "runtime" to runtime,
         )
@@ -259,8 +260,12 @@ object AdminActions {
     }
 
     private fun enableSecureComponent(context: Context, setting: String, component: String): Map<String, Any?> {
-        val target = ComponentName.unflattenFromString(component)
+        val named = ComponentName.unflattenFromString(component)
             ?: return mapOf("ok" to false, "error" to "'$component' is not a component name.")
+        // Always this installed app: a build can carry another application id
+        // than the source, and Android silently drops an entry for an app it
+        // does not know, so the switch seemed dead.
+        val target = ComponentName(context.packageName, named.className)
         if (secureListContains(context, setting, target)) return mapOf("ok" to true, "already" to true)
         return try {
             val resolver = context.contentResolver

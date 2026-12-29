@@ -73,6 +73,7 @@ class DeviceAdminStatus {
     this.sdk = 0,
     this.manufacturer = '',
     this.model = '',
+    this.packageName = '',
     this.grants = const {},
     this.runtime = const {},
   });
@@ -85,6 +86,9 @@ class DeviceAdminStatus {
   final int sdk;
   final String manufacturer;
   final String model;
+
+  /// The installed app's id, which a build may override; '' off-device.
+  final String packageName;
 
   /// Grant id (see [DeviceGrants]) → held.
   final Map<String, bool> grants;
@@ -111,6 +115,7 @@ class DeviceAdminStatus {
       deviceOwner: map['device_owner'] == true,
       adminActive: map['admin_active'] == true,
       sdk: map['sdk'] as int? ?? 0,
+      packageName: map['package'] as String? ?? '',
       manufacturer: map['manufacturer'] as String? ?? '',
       model: map['model'] as String? ?? '',
       grants: bools(map['grants']),

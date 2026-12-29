@@ -160,7 +160,7 @@ class _DeviceAdminScreenState extends ConsumerState<DeviceAdminScreen>
       };
 
   Future<void> _showAdbDialog(GrantSpec spec) async {
-    final command = spec.adbCommand ?? '';
+    final command = spec.commandFor(_status?.packageName ?? '');
     await showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(

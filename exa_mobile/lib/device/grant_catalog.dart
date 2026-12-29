@@ -45,6 +45,14 @@ class GrantSpec {
   /// For [GrantFix.adb] (and as a hint elsewhere): the one-line command.
   final String? adbCommand;
 
+  static const packageSlot = '{package}';
+
+  /// [adbCommand] for the app as installed on this phone.
+  String commandFor(String package) => (adbCommand ?? '').replaceAll(
+    packageSlot,
+    package.isEmpty ? DeviceOwnerBackend.packageName : package,
+  );
+
   /// Where to find the switch, for pages that vary by phone.
   final String? handHint;
 
@@ -64,7 +72,8 @@ class GrantSpec {
 class GrantCatalog {
   GrantCatalog._();
 
-  static const _pkg = DeviceOwnerBackend.packageName;
+  /// Stands for the installed app's id; see [GrantSpec.commandFor].
+  static const _pkg = GrantSpec.packageSlot;
 
   static const entries = <GrantSpec>[
     GrantSpec(
