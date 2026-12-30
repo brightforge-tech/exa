@@ -20,6 +20,8 @@ import android.telephony.PhoneNumberUtils
 import android.telephony.SmsManager
 import android.telephony.TelephonyManager
 import android.util.Log
+import androidx.core.content.FileProvider
+import java.io.File
 import java.util.Locale
 
 /**
@@ -276,6 +278,70 @@ object PhoneActions {
             .setPackage(pkg)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .putExtra(EXTRA_DIGITS, digits)
+    }
+
+    /**
+     * Hands a stored file to another app through a share intent, with the
+     * optional [text] as its caption. With [targetPackage] the send goes
+     * straight to that app (WhatsApp opens its chat picker with the file
+     * attached); without one the system share sheet lets the user choose.
+     * Either way the user finishes the send or post - `share_opened` means
+     * only that the sheet or app opened, never that anything went out.
+     */
+    fun shareFile(
+        context: Context,
+        filePath: String,
+        mimeType: String?,
+        targetPackage: String?,
+        text: String?,
+    ): Map<String, Any?> {
+        Log.d(TAG, "shareFile filePath=$filePath mime=$mimeType target=$targetPackage")
+        val file = File(filePath)
+        if (!file.isFile) {
+            Log.w(TAG, "shareFile failed: file not on phone: $filePath")
+            return failed("The file is not on the phone.")
+        }
+        if (targetPackage != null && !isInstalled(context, targetPackage)) {
+            Log.w(TAG, "shareFile failed: target not installed: $targetPackage")
+            return failed("That app is not installed on this phone.")
+        }
+        val uri = try {
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "shareFile FileProvider failed for $filePath", e)
+            return failed("The file could not be shared: ${e.message ?: e::class.java.simpleName}")
+        }
+        Log.d(TAG, "shareFile FileProvider uri=$uri")
+        val send = Intent(Intent.ACTION_SEND).apply {
+            setType(mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream")
+            putExtra(Intent.EXTRA_STREAM, uri)
+            if (!text.isNullOrBlank()) putExtra(Intent.EXTRA_TEXT, text)
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK,
+            )
+        }
+        return try {
+            if (targetPackage != null) {
+                context.startActivity(send.setPackage(targetPackage))
+            } else {
+                context.startActivity(
+                    Intent.createChooser(send, "Share file")
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }
+            Log.d(TAG, "shareFile intent started for $filePath")
+            mapOf("status" to "share_opened")
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "shareFile failed: no app can receive $filePath", e)
+            failed("No app can receive this file.")
+        } catch (e: Exception) {
+            Log.w(TAG, "shareFile failed starting intent for $filePath", e)
+            failed("The file could not be shared: ${e.message ?: e::class.java.simpleName}")
+        }
     }
 
     fun isInstalled(context: Context, pkg: String): Boolean {

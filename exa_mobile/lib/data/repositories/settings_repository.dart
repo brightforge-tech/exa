@@ -451,4 +451,87 @@ class SettingsRepository {
 
   Future<void> setRecordingsVoiceNoteCursor(String cursor) =>
       setValue(recordingsVoiceNoteCursorKey, cursor);
+
+  // ------------------------------------------------------- media generation --
+
+  /// Image/video generation (Settings > Media generation) talks to an
+  /// OpenAI-compatible endpoint - by default OpenAI itself. It is a
+  /// separate capability from the chat provider: Claude and DeepSeek cannot
+  /// generate media, and a local chat server usually cannot either, so the
+  /// media endpoint and its key are configured independently.
+  static const mediaBaseUrlKey = 'media.base_url';
+  static const mediaImageModelKey = 'media.image_model';
+  static const mediaVideoModelKey = 'media.video_model';
+  static const _mediaApiKeyStorageKey = 'media_api_key';
+
+  static const defaultMediaBaseUrl = 'https://api.openai.com/v1';
+
+  /// Current OpenAI image model (verified against the API reference when
+  /// this was added). Any model id the endpoint serves can be typed in.
+  static const defaultMediaImageModel = 'gpt-image-2.6-flare';
+
+  /// Current OpenAI video model. Any model id the endpoint serves can be
+  /// typed in (e.g. `sora-2-pro`).
+  static const defaultMediaVideoModel = 'sora-2';
+
+  Future<String> getMediaBaseUrl() async {
+    final stored = await getValue(mediaBaseUrlKey);
+    return (stored == null || stored.trim().isEmpty)
+        ? defaultMediaBaseUrl
+        : stored.trim();
+  }
+
+  Future<void> setMediaBaseUrl(String url) => setValue(mediaBaseUrlKey, url);
+
+  Future<String> getMediaImageModel() async =>
+      await getValue(mediaImageModelKey) ?? defaultMediaImageModel;
+
+  Future<void> setMediaImageModel(String model) =>
+      setValue(mediaImageModelKey, model);
+
+  Future<String> getMediaVideoModel() async =>
+      await getValue(mediaVideoModelKey) ?? defaultMediaVideoModel;
+
+  Future<void> setMediaVideoModel(String model) =>
+      setValue(mediaVideoModelKey, model);
+
+  /// The media API key, in secure storage like every other credential.
+  /// Deliberately *not* the Anthropic or DeepSeek key: those backends do
+  /// not serve `/images/generations` or `/videos`.
+  Future<String?> getMediaApiKey() async {
+    try {
+      return await _secureStorage.read(key: _mediaApiKeyStorageKey);
+    } catch (e) {
+      if (isDecryptionFailure(e)) return null;
+      rethrow;
+    }
+  }
+
+  Future<void> setMediaApiKey(String? key) async {
+    if (key == null || key.trim().isEmpty) {
+      await _secureStorage.delete(key: _mediaApiKeyStorageKey);
+    } else {
+      await _secureStorage.write(
+        key: _mediaApiKeyStorageKey,
+        value: key.trim(),
+      );
+    }
+  }
+
+  Future<bool> hasMediaApiKey() async {
+    final key = await getMediaApiKey();
+    return key != null && key.isNotEmpty;
+  }
+
+  // ------------------------------------------------ expertise skills --
+
+  /// Whether a built-in expertise skill (accountant, social-media
+  /// expert, ...) may be matched for a turn. On by default: the user turns
+  /// a skill off in Settings > Skills when it keeps firing when they did
+  /// not mean it.
+  Future<bool> isExpertiseSkillEnabled(String skillId) async =>
+      await getValue('skill.$skillId.enabled') != 'false';
+
+  Future<void> setExpertiseSkillEnabled(String skillId, bool enabled) =>
+      setValue('skill.$skillId.enabled', enabled ? 'true' : 'false');
 }

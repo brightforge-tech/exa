@@ -55,26 +55,25 @@ enum CapabilityRefusal {
   lockedDevice;
 
   String get code => switch (this) {
-        unattended => 'unattended_capability',
-        awaitingClarification => 'awaiting_clarification',
-        lockedDevice => 'locked_device',
-      };
+    unattended => 'unattended_capability',
+    awaitingClarification => 'awaiting_clarification',
+    lockedDevice => 'locked_device',
+  };
 
   String reasonFor(String tool, ToolCapability capability) => switch (this) {
-        unattended => _unattendedReason(tool, capability),
-        awaitingClarification =>
-          "This turn does not yet know what the user meant, so '$tool' - "
-              'anything that changes something - is blocked until they say. '
-              'You may still read. Look up the candidates, name them '
-              'concretely, and end with exactly one question asking which they '
-              'meant. Do not guess and do not act.',
-        lockedDevice => _lockedDeviceReason(tool, capability),
-      };
+    unattended => _unattendedReason(tool, capability),
+    awaitingClarification =>
+      "This turn does not yet know what the user meant, so '$tool' - "
+          'anything that changes something - is blocked until they say. '
+          'You may still read. Look up the candidates, name them '
+          'concretely, and end with exactly one question asking which they '
+          'meant. Do not guess and do not act.',
+    lockedDevice => _lockedDeviceReason(tool, capability),
+  };
 
   static String _unattendedReason(String tool, ToolCapability capability) {
     final what = switch (capability) {
-      ToolCapability.outbound =>
-        'reaches other people or an external service',
+      ToolCapability.outbound => 'reaches other people or an external service',
       ToolCapability.destructive => 'permanently deletes data',
       ToolCapability.purchase => 'spends money',
       ToolCapability.selfModifying => 'changes your own rules or schedule',
@@ -82,7 +81,7 @@ enum CapabilityRefusal {
     };
     final grantHint = capability == ToolCapability.outbound
         ? ' (A scheduled job may only do this when the user set it up with '
-            "an explicit outbound grant for '$tool'; this one was not.)"
+              "an explicit outbound grant for '$tool'; this one was not.)"
         : '';
     return "'$tool' $what, so it is blocked in a scheduled run where the "
         'user cannot approve it.$grantHint Do the rest of the task and say '
@@ -149,10 +148,7 @@ class CapabilityPolicy {
   /// message anyone, delete anything, spend money, or rewrite its own rules
   /// and schedule while nobody is watching.
   static const unattended = CapabilityPolicy(
-    allowedCapabilities: {
-      ToolCapability.read,
-      ToolCapability.localWrite,
-    },
+    allowedCapabilities: {ToolCapability.read, ToolCapability.localWrite},
     canRunNestedJobs: false,
   );
 
@@ -178,10 +174,7 @@ class CapabilityPolicy {
   /// agent's own rules waits for an unlock. Same surface as [unattended],
   /// for a different reason, and its refusal says that reason.
   static const lockScreen = CapabilityPolicy(
-    allowedCapabilities: {
-      ToolCapability.read,
-      ToolCapability.localWrite,
-    },
+    allowedCapabilities: {ToolCapability.read, ToolCapability.localWrite},
     canRunNestedJobs: false,
     refusal: CapabilityRefusal.lockedDevice,
   );
@@ -252,8 +245,10 @@ class JobPermissions {
   /// invoices and nothing else through the ERP. A bare `send_api_request`
   /// grant covers every write operation of every connected system, which is
   /// why `create_scheduled_job` asks for the narrow form.
-  bool grantsOutbound(String tool,
-      [Map<String, Object?> arguments = const {}]) {
+  bool grantsOutbound(
+    String tool, [
+    Map<String, Object?> arguments = const {},
+  ]) {
     if (outboundGrants.contains(tool)) return true;
     final target = grantTargetOf(tool, arguments);
     return target != null && outboundGrants.contains('$tool:$target');
@@ -277,11 +272,10 @@ class JobPermissions {
   static String grantTool(String grant) => grant.split(':').first;
 
   Map<String, Object?> toJson() => {
-        if (allowedTools.isNotEmpty) 'allowed_tools': allowedTools.toList(),
-        if (blockedTools.isNotEmpty) 'blocked_tools': blockedTools.toList(),
-        if (outboundGrants.isNotEmpty)
-          'outbound_grants': outboundGrants.toList(),
-      };
+    if (allowedTools.isNotEmpty) 'allowed_tools': allowedTools.toList(),
+    if (blockedTools.isNotEmpty) 'blocked_tools': blockedTools.toList(),
+    if (outboundGrants.isNotEmpty) 'outbound_grants': outboundGrants.toList(),
+  };
 
   String? encode() => isEmpty ? null : jsonEncode(toJson());
 
@@ -318,9 +312,9 @@ class JobPermissions {
 /// The answer from [CapabilityGate].
 class CapabilityDecision {
   const CapabilityDecision.allowed()
-      : isAllowed = true,
-        code = null,
-        reason = null;
+    : isAllowed = true,
+      code = null,
+      reason = null;
 
   const CapabilityDecision.denied(this.code, this.reason) : isAllowed = false;
 
@@ -488,6 +482,16 @@ class CapabilityGate {
     'list_workflows': ToolCapability.read,
     'create_workflow': ToolCapability.selfModifying,
     'delete_workflow': ToolCapability.selfModifying,
+    // Media generation reaches an external paid service and stores the
+    // result locally. Interactive asks are allowed (the explicit request
+    // is the authorisation); unattended runs are refused unless a job
+    // grants this one tool.
+    'generate_image': ToolCapability.outbound,
+    'generate_video': ToolCapability.outbound,
+    // Handing a stored file to another app: the user still finishes the
+    // send or post, but Exa put the file in front of them, so it is
+    // outbound like the other hand-offs - refused unattended.
+    'share_file': ToolCapability.outbound,
   };
 
   /// An unknown tool is assumed to be as dangerous as the strictest class
@@ -525,7 +529,11 @@ class CapabilityGate {
         !jobPermissions.allowedTools.contains(tool) &&
         capability != ToolCapability.read &&
         !_editsAllowedKind(
-            tool, capability, arguments, jobPermissions.allowedTools)) {
+          tool,
+          capability,
+          arguments,
+          jobPermissions.allowedTools,
+        )) {
       return CapabilityDecision.denied(
         'job_tool_not_allowed',
         "This job may only use: ${_list(jobPermissions.allowedTools)} "
@@ -539,7 +547,8 @@ class CapabilityGate {
     // a turn narrowed further (awaiting clarification, or typed on the lock
     // screen) keeps its own refusal, because those are not "nobody can
     // approve this" - they are "we do not know / do not trust who asked".
-    final granted = capability == ToolCapability.outbound &&
+    final granted =
+        capability == ToolCapability.outbound &&
         effective.refusal == CapabilityRefusal.unattended &&
         jobPermissions.grantsOutbound(tool, arguments);
     if (!effective.allows(capability) && !granted) {
@@ -656,7 +665,10 @@ class CapabilityContext {
   /// `ToolRegistry.execute` after the [CapabilityGate], and refused, logged
   /// and reported exactly like a gate denial. Null when allowed.
   final CapabilityDecision? Function(
-      String tool, Map<String, Object?> arguments)? runCheck;
+    String tool,
+    Map<String, Object?> arguments,
+  )?
+  runCheck;
 
   final AgentRunMode runMode;
   final JobPermissions jobPermissions;
@@ -726,8 +738,7 @@ class CapabilityContext {
       writeScope ??
       (isUnattended ? WriteScope.unattendedDefault : WriteScope.unrestricted);
 
-  bool get hasSeenExternalContent =>
-      externalContentTracker?.seen ?? false;
+  bool get hasSeenExternalContent => externalContentTracker?.seen ?? false;
 
   CreationProvenance get effectiveProvenance =>
       provenance ??

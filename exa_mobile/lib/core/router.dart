@@ -27,6 +27,8 @@ import '../features/settings/mail_accounts_screen.dart';
 import '../features/settings/memory_screen.dart';
 import '../features/settings/overlay_settings_screen.dart';
 import '../features/settings/voice_settings_screen.dart';
+import '../features/settings/media_generation_screen.dart';
+import '../features/settings/skills_screen.dart';
 import '../features/settings/workflows_screen.dart';
 import '../features/settings/pending_approvals_screen.dart';
 import '../features/settings/permissions_screen.dart';
@@ -201,6 +203,14 @@ final routerProvider = Provider<GoRouter>((ref) {
                   GoRoute(
                     path: 'workflows',
                     builder: (context, state) => const WorkflowsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'skills',
+                    builder: (context, state) => const SkillsScreen(),
+                  ),
+                  GoRoute(
+                    path: 'media-generation',
+                    builder: (context, state) => const MediaGenerationScreen(),
                   ),
                   GoRoute(
                     path: 'permissions',

@@ -99,11 +99,14 @@
          WorkManager.getInstance() from a coroutine during plugin registration,
          so the resulting exception killed the process on launch rather than
          degrading. See ExaApplication for the full account. -->
+    <!-- LAN endpoints (local LLM servers, the WanGP media bridge) are
+         plain HTTP; cloud endpoints all use HTTPS. -->
     <application
         android:label="Exa"
         android:name=".ExaApplication"
         android:icon="@mipmap/ic_launcher"
-        android:restoreAnyVersion="true">
+        android:restoreAnyVersion="true"
+        android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -154,6 +157,21 @@
              android:exported is required to be true so the system can bind
              it, and the BIND_ permission is what stops anything else doing
              so. -->
+        <!-- Hands stored files (generated images and videos, stored uploads)
+              to other apps through share intents - WhatsApp, a social app's
+              post composer, anything that takes ACTION_SEND. The provider
+              only serves Exa's own attachments/ directory; a receiving app
+              gets read access to the one file the intent names. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <service
             android:name=".messaging.ExaNotificationListener"
             android:exported="true"

@@ -24,18 +24,18 @@ class ContactNumber {
   final bool primary;
 
   static ContactNumber fromMap(Map<Object?, Object?> map) => ContactNumber(
-        number: map['number'] as String? ?? '',
-        normalized: map['normalized'] as String? ?? map['number'] as String? ?? '',
-        label: map['label'] as String? ?? '',
-        primary: map['primary'] == true,
-      );
+    number: map['number'] as String? ?? '',
+    normalized: map['normalized'] as String? ?? map['number'] as String? ?? '',
+    label: map['label'] as String? ?? '',
+    primary: map['primary'] == true,
+  );
 
   Map<String, Object?> toJson() => {
-        'number': number,
-        'normalized': normalized,
-        if (label.isNotEmpty) 'label': label,
-        if (primary) 'primary': true,
-      };
+    'number': number,
+    'normalized': normalized,
+    if (label.isNotEmpty) 'label': label,
+    if (primary) 'primary': true,
+  };
 }
 
 /// A contact with at least one phone number.
@@ -46,18 +46,19 @@ class PhoneContact {
   final List<ContactNumber> numbers;
 
   static PhoneContact fromMap(Map<Object?, Object?> map) => PhoneContact(
-        name: map['name'] as String? ?? '',
-        numbers: (map['numbers'] as List?)
-                ?.whereType<Map<Object?, Object?>>()
-                .map(ContactNumber.fromMap)
-                .toList() ??
-            const [],
-      );
+    name: map['name'] as String? ?? '',
+    numbers:
+        (map['numbers'] as List?)
+            ?.whereType<Map<Object?, Object?>>()
+            .map(ContactNumber.fromMap)
+            .toList() ??
+        const [],
+  );
 
   Map<String, Object?> toJson() => {
-        'name': name,
-        'numbers': [for (final n in numbers) n.toJson()],
-      };
+    'name': name,
+    'numbers': [for (final n in numbers) n.toJson()],
+  };
 }
 
 /// What the phone did with a send / call / hand-off request.
@@ -114,7 +115,8 @@ class PhonePermissions {
   /// Whether the device has a radio at all (a tablet does not).
   final bool telephony;
 
-  static PhonePermissions fromMap(Map<Object?, Object?>? map) => PhonePermissions(
+  static PhonePermissions fromMap(Map<Object?, Object?>? map) =>
+      PhonePermissions(
         sms: map?['sms'] == true,
         call: map?['call'] == true,
         contacts: map?['contacts'] == true,
@@ -148,8 +150,9 @@ class PhoneBridge {
     }
   }
 
-  Future<PhonePermissions> permissions() async =>
-      PhonePermissions.fromMap(await _call<Map<Object?, Object?>>('permissions'));
+  Future<PhonePermissions> permissions() async => PhonePermissions.fromMap(
+    await _call<Map<Object?, Object?>>('permissions'),
+  );
 
   /// `interactive` (screen on) and `locked` (keyguard up). A scheduled call
   /// only dials outright when someone is plausibly looking at the phone.
@@ -169,9 +172,14 @@ class PhoneBridge {
   /// Contacts whose name contains [query], with their numbers. Throws
   /// nothing: a missing permission comes back as an empty list and the
   /// caller checks [permissions] to explain why.
-  Future<List<PhoneContact>> findContacts(String query, {int limit = 10}) async {
-    final raw = await _call<List<Object?>>(
-        'findContacts', {'query': query, 'limit': limit});
+  Future<List<PhoneContact>> findContacts(
+    String query, {
+    int limit = 10,
+  }) async {
+    final raw = await _call<List<Object?>>('findContacts', {
+      'query': query,
+      'limit': limit,
+    });
     return raw
             ?.whereType<Map<Object?, Object?>>()
             .map(PhoneContact.fromMap)
@@ -182,13 +190,17 @@ class PhoneBridge {
   Future<PhoneActionOutcome> sendSms({
     required String number,
     required String text,
-  }) async =>
-      PhoneActionOutcome.fromMap(await _call<Map<Object?, Object?>>(
-          'sendSms', {'number': number, 'text': text}));
+  }) async => PhoneActionOutcome.fromMap(
+    await _call<Map<Object?, Object?>>('sendSms', {
+      'number': number,
+      'text': text,
+    }),
+  );
 
   Future<PhoneActionOutcome> placeCall(String number) async =>
       PhoneActionOutcome.fromMap(
-          await _call<Map<Object?, Object?>>('placeCall', {'number': number}));
+        await _call<Map<Object?, Object?>>('placeCall', {'number': number}),
+      );
 
   /// Opens WhatsApp on the chat for [number] with [text] typed in. The user
   /// presses Send; the outcome is `composer_opened`, never `sent`.
@@ -196,11 +208,32 @@ class PhoneBridge {
     String? number,
     required String text,
     bool business = false,
-  }) async =>
-      PhoneActionOutcome.fromMap(await _call<Map<Object?, Object?>>(
-        'openWhatsApp',
-        {'number': number, 'text': text, 'business': business},
-      ));
+  }) async => PhoneActionOutcome.fromMap(
+    await _call<Map<Object?, Object?>>('openWhatsApp', {
+      'number': number,
+      'text': text,
+      'business': business,
+    }),
+  );
+
+  /// Hands a stored file to another app through a share intent, with
+  /// [text] as its caption. [targetPackage] (e.g. `com.whatsapp`,
+  /// `com.instagram.android`) sends straight to that app; without one
+  /// the system share sheet lets the user choose. The outcome is
+  /// `share_opened` - the user still finishes the send or post.
+  Future<PhoneActionOutcome> shareFile({
+    required String filePath,
+    String? mimeType,
+    String? targetPackage,
+    String? text,
+  }) async => PhoneActionOutcome.fromMap(
+    await _call<Map<Object?, Object?>>('shareFile', {
+      'file_path': filePath,
+      ?'mime_type': mimeType,
+      ?'target_package': targetPackage,
+      ?'text': text,
+    }),
+  );
 
   /// Whether the user let Exa read WhatsApp's voice-note folder.
   Future<bool> hasVoiceNoteFolder() async =>
@@ -212,8 +245,9 @@ class PhoneBridge {
   /// Finished voice notes that landed in that folder after [since]: received
   /// and sent alike. Empty without the grant.
   Future<List<VoiceNoteFile>> voiceNotes({required DateTime since}) async {
-    final raw = await _call<List<Object?>>(
-        'listVoiceNotes', {'since': since.millisecondsSinceEpoch});
+    final raw = await _call<List<Object?>>('listVoiceNotes', {
+      'since': since.millisecondsSinceEpoch,
+    });
     return [
       for (final map in (raw ?? const []).whereType<Map<Object?, Object?>>())
         if (map['id'] is String &&
@@ -221,8 +255,9 @@ class PhoneBridge {
             map['duration_ms'] is int)
           VoiceNoteFile(
             id: map['id'] as String,
-            modified:
-                DateTime.fromMillisecondsSinceEpoch(map['modified'] as int),
+            modified: DateTime.fromMillisecondsSinceEpoch(
+              map['modified'] as int,
+            ),
             duration: Duration(milliseconds: map['duration_ms'] as int),
           ),
     ];
@@ -230,9 +265,9 @@ class PhoneBridge {
 
   /// Copies one of [voiceNotes] into Exa's own media directory.
   Future<({String file, int sizeBytes, String contentHash})?> copyVoiceNote(
-      String id) async {
-    final map =
-        await _call<Map<Object?, Object?>>('copyVoiceNote', {'id': id});
+    String id,
+  ) async {
+    final map = await _call<Map<Object?, Object?>>('copyVoiceNote', {'id': id});
     final file = map?['file'], size = map?['size_bytes'];
     final hash = map?['content_hash'];
     if (file is! String || size is! int || hash is! String) return null;
@@ -250,17 +285,15 @@ class PhoneBridge {
     String text = '',
     required String title,
     required String body,
-  }) async =>
-      PhoneActionOutcome.fromMap(await _call<Map<Object?, Object?>>(
-        'notifyPhoneAction',
-        {
-          'kind': kind,
-          'number': number,
-          'text': text,
-          'title': title,
-          'body': body,
-        },
-      ));
+  }) async => PhoneActionOutcome.fromMap(
+    await _call<Map<Object?, Object?>>('notifyPhoneAction', {
+      'kind': kind,
+      'number': number,
+      'text': text,
+      'title': title,
+      'body': body,
+    }),
+  );
 
   /// Whether a chat can be answered right now through its own notification
   /// reply action (the message is still unread in the shade).

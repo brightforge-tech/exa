@@ -153,6 +153,15 @@ class ExaPhonePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 "isInstalled" -> result.success(
                     PhoneActions.isInstalled(context, call.argument<String>("package") ?: ""),
                 )
+                "shareFile" -> result.success(
+                    PhoneActions.shareFile(
+                        context,
+                        call.argument<String>("file_path") ?: "",
+                        call.argument<String>("mime_type"),
+                        call.argument<String>("target_package"),
+                        call.argument<String>("text"),
+                    ),
+                )
                 "notifyPhoneAction" -> result.success(
                     PhoneActions.notifyAction(
                         context,

@@ -63,6 +63,7 @@ class ToolProgress {
     'store_file': 'Saving that file.',
     'write_file': 'Writing that file.',
     'delete_file': 'Deleting that file.',
+    'share_file': 'Sharing that file.',
     // Web and browser.
     'web_search': 'Searching the web.',
     'read_web_page': _browser,
@@ -117,10 +118,20 @@ class ToolProgress {
     'list_api_watches': 'Checking what I am watching.',
     'create_api_watch': 'Setting up that watch.',
     'delete_api_watch': 'Removing that watch.',
+    // Generated media.
+    'generate_image': 'Creating that image.',
+    'generate_video': 'Creating that video.',
   };
 
   static const _lookups = {
-    'check', 'find', 'get', 'list', 'query', 'read', 'search', 'summarize',
+    'check',
+    'find',
+    'get',
+    'list',
+    'query',
+    'read',
+    'search',
+    'summarize',
     'sync',
   };
 

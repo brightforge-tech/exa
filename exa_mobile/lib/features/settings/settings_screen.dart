@@ -200,6 +200,22 @@ class SettingsScreen extends ConsumerWidget {
           SettingsGroup.automation => [
             ListTile(
               leading: const Icon(Icons.auto_awesome_outlined),
+              title: const Text('Skills'),
+              subtitle: const Text(
+                'Expertise roles - accountant, social-media expert and more',
+              ),
+              onTap: () => context.push('/settings/skills'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.image_outlined),
+              title: const Text('Media generation'),
+              subtitle: const Text(
+                'Generate images and videos when you ask Exa to',
+              ),
+              onTap: () => context.push('/settings/media-generation'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.auto_awesome_outlined),
               title: const Text('Proactive Exa'),
               subtitle: const Text(
                 'Thinking while idle, daily and weekly plans, what it raises',

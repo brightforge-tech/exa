@@ -24,12 +24,15 @@ class ToolLabels {
     'list_files': ('Listed files', 'list files'),
     'read_file': ('Read file', 'read a file'),
     'delete_file': ('Deleted file', 'delete a file'),
+    'share_file': ('Shared file', 'share a file'),
     'sync_messages': ('Checked chats', 'check for new chat messages'),
     'list_chats': ('Listed chats', 'list chats'),
     'read_message_context': ('Read messages', 'read new chat messages'),
     'read_chat': ('Read chat', 'read a chat'),
-    'mark_message_digested':
-        ('Marked chats handled', 'mark chat messages as handled'),
+    'mark_message_digested': (
+      'Marked chats handled',
+      'mark chat messages as handled',
+    ),
     'reply_to_chat': ('Replied in chat', 'reply in a chat'),
     'find_contact': ('Looked up contact', 'look up a contact'),
     'send_sms': ('Sent text', 'send a text message'),
@@ -43,8 +46,10 @@ class ToolLabels {
     'move_day_plan_item': ('Moved plan item', 'move a day-plan item'),
     'unplan_day_item': ('Unplanned item', 'take an item off the day plan'),
     'sync_device_calendar': ('Synced calendar', 'import the phone calendar'),
-    'add_to_phone_calendar':
-        ('Queued calendar event', 'queue an event for the phone calendar'),
+    'add_to_phone_calendar': (
+      'Queued calendar event',
+      'queue an event for the phone calendar',
+    ),
     'read_email_context': ('Read mail', 'read new emails'),
     'mark_email_digested': ('Marked mail handled', 'mark emails as handled'),
     'delete_email': ('Deleted email', 'delete an email'),
@@ -56,27 +61,37 @@ class ToolLabels {
     'run_scheduled_job_now': ('Ran job', 'run a scheduled job now'),
     'delete_scheduled_job': ('Deleted job', 'delete a scheduled job'),
     'list_browser_tabs': ('Listed tabs', 'list browser tabs'),
-    'read_current_browser_page':
-        ('Read page', 'read the current browser page'),
+    'read_current_browser_page': ('Read page', 'read the current browser page'),
     'read_browser_context': ('Read pages', 'read browser pages'),
     'summarize_browser_page': ('Summarized page', 'summarize a browser page'),
     'flag_for_follow_up': ('Saved a question', 'save a question for you'),
     'resolve_follow_up': ('Settled a question', 'settle a saved question'),
     'web_search': ('Searched the web', 'search the web'),
     'read_web_page': ('Read web page', 'read a web page'),
-    'list_api_operations':
-        ('Checked connected systems', 'look up a connected system'),
-    'query_api': ('Looked up records', 'look something up in a connected '
-        'system'),
-    'send_api_request':
-        ('Updated connected system', 'create, change or send something in a '
-            'connected system'),
-    'delete_api_record':
-        ('Deleted in connected system', 'delete something in a connected '
-            'system'),
-    'create_api_watch':
-        ('Started watching', 'keep an eye on something in a connected '
-            'system'),
+    'list_api_operations': (
+      'Checked connected systems',
+      'look up a connected system',
+    ),
+    'query_api': (
+      'Looked up records',
+      'look something up in a connected '
+          'system',
+    ),
+    'send_api_request': (
+      'Updated connected system',
+      'create, change or send something in a '
+          'connected system',
+    ),
+    'delete_api_record': (
+      'Deleted in connected system',
+      'delete something in a connected '
+          'system',
+    ),
+    'create_api_watch': (
+      'Started watching',
+      'keep an eye on something in a connected '
+          'system',
+    ),
     'list_api_watches': ('Checked watches', 'list what Exa is watching'),
     'delete_api_watch': ('Stopped watching', 'stop watching something'),
     'list_workflows': ('Listed workflows', 'list saved workflows'),
@@ -105,14 +120,18 @@ class ToolLabels {
     'delete_record': ('Deleted record', 'delete a record'),
     'list_collections': ('Listed collections', 'list collections'),
     'list_records': ('Listed records', 'list records'),
-    'propose_behavior_change':
-        ('Proposed rule', 'propose a behavior rule change'),
+    'propose_behavior_change': (
+      'Proposed rule',
+      'propose a behavior rule change',
+    ),
     'list_agent_behaviors': ('Listed rules', 'list behavior rules'),
     'pause_behavior': ('Paused rule', 'pause a behavior rule'),
     'activate_behavior': ('Activated rule', 'activate a behavior rule'),
     'update_behavior': ('Updated rule', 'update a behavior rule'),
-    'rollback_behavior_version':
-        ('Rolled back rule', 'roll back a behavior rule'),
+    'rollback_behavior_version': (
+      'Rolled back rule',
+      'roll back a behavior rule',
+    ),
     'evaluate_behavior': ('Evaluated rule', 'evaluate a behavior rule'),
     'expand_tools': ('Loaded tools', 'load more tools'),
   };

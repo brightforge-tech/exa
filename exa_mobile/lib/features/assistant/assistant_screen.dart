@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:exa_voice/exa_voice.dart';
 import 'package:flutter/material.dart';
@@ -1073,6 +1074,76 @@ class _QuickChip extends StatelessWidget {
   }
 }
 
+/// One item Exa generated with `generate_image` / `generate_video`:
+/// the image inline, a video as a row that opens Files (there is no
+/// in-chat video player; the file is what matters).
+class _GeneratedMedia extends StatelessWidget {
+  const _GeneratedMedia({required this.media});
+
+  final Map<String, Object?> media;
+
+  @override
+  Widget build(BuildContext context) {
+    final kind = media['kind'] as String? ?? 'image';
+    final path = media['file_path'] as String?;
+    final name = media['name'] as String? ?? 'Generated media';
+    final theme = Theme.of(context);
+    if (kind == 'image' && path != null) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: Image.file(
+          File(path),
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) =>
+              _fallback(theme, Icons.broken_image_outlined, name),
+        ),
+      );
+    }
+    // Video (or an image whose file is gone): a tappable row to Files.
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: () => context.go('/files'),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            kind == 'video' ? Icons.movie_outlined : Icons.image_outlined,
+            size: 18,
+            color: ExaColors.textSecondary,
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              kind == 'video' ? '$name - tap to open in Files' : name,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: ExaColors.textSecondary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _fallback(ThemeData theme, IconData icon, String name) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Icon(icon, size: 18, color: ExaColors.textSecondary),
+      const SizedBox(width: 6),
+      Flexible(
+        child: Text(
+          name,
+          overflow: TextOverflow.ellipsis,
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: ExaColors.textSecondary,
+          ),
+        ),
+      ),
+    ],
+  );
+}
+
 class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
     required this.message,
@@ -1104,6 +1175,12 @@ class _MessageBubble extends StatelessWidget {
         (message.meta?['quick_actions'] as List?)?.cast<Map>() ?? const [];
     final attachments =
         (message.meta?['attachments'] as List?)?.cast<String>() ?? const [];
+    final generatedMedia =
+        (message.meta?['generated_media'] as List?)
+            ?.whereType<Map>()
+            .map((entry) => entry.cast<String, Object?>())
+            .toList() ??
+        const <Map<String, Object?>>[];
     final isScheduled = message.meta?['source'] == 'scheduled_job';
     final jobTitle = message.meta?['job_title'] as String?;
 
@@ -1175,6 +1252,13 @@ class _MessageBubble extends StatelessWidget {
                 ),
               ),
             if (message.content.isNotEmpty) const SizedBox(height: 4),
+          ],
+          if (generatedMedia.isNotEmpty) ...[
+            for (final media in generatedMedia)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: _GeneratedMedia(media: media),
+              ),
           ],
           if (message.content.isNotEmpty)
             Text(

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Paths the FileProvider may hand to other apps: Exa's stored
+     attachments only. getApplicationDocumentsDirectory() on Android is
+     <dataDir>/app_flutter - neither files-path (<dataDir>/files) nor
+     cache-path covers it, and root-path is relative to / so the path is
+     absolute. AttachmentRepository writes to
+     data/data/com.cryptcore.exa/app_flutter/attachments/. -->
+<paths>
+    <root-path name="attachments"
+        path="data/data/com.cryptcore.exa/app_flutter/attachments/" />
+</paths>

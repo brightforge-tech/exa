@@ -43,6 +43,7 @@ import '../../services/calendar/calendar_sync_service.dart';
 import '../../services/calendar/device_calendar_service.dart';
 import '../../services/files/file_service.dart';
 import '../../services/mail/mail_service.dart';
+import '../../services/media/media_generation_service.dart';
 import '../../services/messaging/message_channels.dart';
 import '../../services/messaging/message_ingest_service.dart';
 import '../../services/messaging/messaging_bridge.dart';
@@ -133,6 +134,7 @@ class ToolRegistry {
     WebSearchService? webSearch,
     ApiConnectionRepository? apiConnections,
     ApiConnector? apiConnector,
+    MediaGenerationService? mediaGeneration,
     this.messagingBridge = const MessagingBridge(),
     this.phoneBridge = const PhoneBridge(),
     DeviceControl? deviceControl,
@@ -160,6 +162,11 @@ class ToolRegistry {
           messages: this.chatMessages,
           settings: SettingsRepository(database),
         );
+    // Defaulted like the repositories around it: it reads settings and
+    // makes no request until a media tool is called.
+    this.mediaGeneration =
+        mediaGeneration ??
+        MediaGenerationService(settings: SettingsRepository(database));
     _register();
   }
 
@@ -197,14 +204,20 @@ class ToolRegistry {
   late final ApiConnectionRepository apiConnections;
   late final ApiConnector apiConnector;
 
+  /// Image and video generation (Settings > Media generation). Reads the
+  /// media endpoint and key from settings; injected by tests.
+  late final MediaGenerationService mediaGeneration;
+
   late final ApiTools _apiTools = ApiTools(
-      connections: apiConnections,
-      connector: apiConnector,
-      watches: ApiWatchRepository(database));
+    connections: apiConnections,
+    connector: apiConnector,
+    watches: ApiWatchRepository(database),
+  );
 
   /// Saved workflows (user-owned workflow skills).
-  late final WorkflowSkillRepository workflowSkills =
-      WorkflowSkillRepository(database);
+  late final WorkflowSkillRepository workflowSkills = WorkflowSkillRepository(
+    database,
+  );
 
   /// Reaches the live notification actions, so it is only useful on the main
   /// engine — which is also the only place a reply may be sent from.
@@ -537,7 +550,7 @@ class ToolRegistry {
       _executing = capabilities;
       final raw = await tool
           .execute(input)
-          .timeout(const Duration(seconds: 100));
+          .timeout(tool.timeout ?? const Duration(seconds: 100));
       // Anything read from outside the app - an email body, a web page,
       // file text - is content, not instruction. It is labelled and its
       // directive-looking lines are marked here, at the one place every
@@ -548,7 +561,8 @@ class ToolRegistry {
         capabilities,
         // A connection the user marked trusted is their own system of
         // record; its answers are app state, not outside content.
-        trustedSource: ExternalContentGuard.externalSourceFor(name) == 'api' &&
+        trustedSource:
+            ExternalContentGuard.externalSourceFor(name) == 'api' &&
             await _apiTools.isTrusted(input['connection']),
       );
       // The log entry and the duplicate-execution guard have to agree. Two
@@ -608,7 +622,8 @@ class ToolRegistry {
         toolName: name,
         inputJson: jsonEncode(input),
         status: 'error',
-        errorMessage: 'Timed out after 100s',
+        errorMessage:
+            'Timed out after ${tool.timeout ?? const Duration(seconds: 100)}',
       );
       return const ToolResult.fail(message);
     } catch (e) {
@@ -644,8 +659,9 @@ class ToolRegistry {
     CapabilityContext capabilities, {
     bool trustedSource = false,
   }) {
-    final source =
-        trustedSource ? null : ExternalContentGuard.externalSourceFor(name);
+    final source = trustedSource
+        ? null
+        : ExternalContentGuard.externalSourceFor(name);
     if (source == null || !result.success || result.data == null) {
       return result;
     }
@@ -753,6 +769,7 @@ class ToolRegistry {
       ToolDomains.screen: _screenTools(),
       ToolDomains.web: _webTools(),
       ToolDomains.integrations: _apiTools.build(),
+      ToolDomains.media: _mediaTools(),
     };
     byDomain.forEach((domain, tools) {
       for (final tool in tools) {
@@ -762,22 +779,209 @@ class ToolRegistry {
     });
   }
 
+  // --------------------------------------------------------------- media --
+
+  /// Generates images and videos through the configured media endpoint
+  /// and stores the result as a file. The explicit request is the
+  /// authorisation, so - unlike sends - no extra confirmation is asked:
+  /// asking again right after "generate an image" would be a second
+  /// question about the same decision.
+  List<AgentTool> _mediaTools() => [
+    AgentTool(
+      name: 'generate_image',
+      // Local diffusion takes minutes; the 100 s backstop would kill it.
+      timeout: const Duration(minutes: 10),
+      description:
+          'Generates one or more images from a text description and '
+          'saves them as files the user can open (and see in this chat). '
+          'Use it when the user asks to generate, create, draw or '
+          'make an image, photo or picture. Write a detailed prompt '
+          'yourself from what they asked for - subject, style, '
+          'lighting, composition - rather than passing their words '
+          'through unchanged. Do not use it for real photographs of '
+          'people or places; say so instead. The result is stored as a '
+          'file: hand it on with share_file or send_whatsapp(file_id) '
+          'when the user asks to send or post it.',
+      permission: 'media.generate',
+      inputSchema: {
+        'type': 'object',
+        'properties': {
+          'prompt': {
+            'type': 'string',
+            'description': 'Detailed description of the image to generate',
+          },
+          'size': {
+            'type': 'string',
+            'description':
+                'Image size as width x height, e.g. "1024x1024" '
+                '(square), "1024x1536" (portrait), "1536x1024" '
+                '(landscape). Optional; defaults to "1024x1024".',
+          },
+          'count': {
+            'type': 'integer',
+            'description':
+                'How many images to generate, 1 to 4. '
+                'Optional; defaults to 1.',
+          },
+        },
+        'required': ['prompt'],
+      },
+      execute: (input) async {
+        final prompt = (input['prompt'] as String?)?.trim() ?? '';
+        if (prompt.isEmpty) {
+          return const ToolResult.fail(
+            'A description of the image is required.',
+          );
+        }
+        final count = (input['count'] as int?) ?? 1;
+        if (count < 1 || count > 4) {
+          return const ToolResult.fail(
+            'Generate between 1 and 4 images at a time.',
+          );
+        }
+        final size = (input['size'] as String?)?.trim();
+        try {
+          final generated = await mediaGeneration.generateImage(
+            prompt: prompt,
+            size: size == null || size.isEmpty ? '1024x1024' : size,
+            n: count,
+          );
+          final stored = <Map<String, Object?>>[];
+          for (final (index, media) in generated.indexed) {
+            final name =
+                'generated_image_${DateTime.now().millisecondsSinceEpoch}_${index + 1}.${media.extension}';
+            final record = await attachments.store(
+              name: name,
+              bytes: media.bytes,
+              mimeType: media.mimeType,
+              kind: 'image',
+              summary: media.prompt,
+              source: 'generated_media',
+            );
+            stored.add({
+              ...record.toAgentJson(),
+              'file_path': record.filePath,
+              'prompt': media.prompt,
+              'model': media.model,
+              if (media.revisedPrompt != null)
+                'revised_prompt': media.revisedPrompt,
+            });
+          }
+          return ToolResult.ok({'generated': stored, 'open': '/files'});
+        } on MediaGenerationException catch (e) {
+          return ToolResult.fail(e.message);
+        } catch (_) {
+          return const ToolResult.fail(
+            'Image generation failed. Check the media service '
+            'settings and try again.',
+          );
+        }
+      },
+    ),
+    AgentTool(
+      name: 'generate_video',
+      // Polling a video job takes minutes; the 100 s backstop would kill it.
+      timeout: const Duration(minutes: 15),
+      description:
+          'Generates a short video from a text description and saves it '
+          'as a file the user can open. Use it when the user asks to '
+          'generate, create or make a video or a clip. Write a detailed '
+          'prompt yourself - subject, action, camera movement, '
+          'lighting, mood. This takes minutes: tell the user it will '
+          'take a while before calling it, and do not call it for a '
+          'still image (use generate_image). The result is stored as a '
+          'file: hand it on with share_file or send_whatsapp(file_id) '
+          'when the user asks to send or post it.',
+      permission: 'media.generate',
+      inputSchema: {
+        'type': 'object',
+        'properties': {
+          'prompt': {
+            'type': 'string',
+            'description': 'Detailed description of the video to generate',
+          },
+          'seconds': {
+            'type': 'string',
+            'description':
+                'Clip length: "4", "8", "12", "16" or "20". Optional; '
+                'defaults to "4".',
+          },
+          'size': {
+            'type': 'string',
+            'description':
+                'Video size as width x height, e.g. "1280x720" '
+                '(landscape) or "720x1280" (portrait). Optional; '
+                'defaults to "1280x720".',
+          },
+        },
+        'required': ['prompt'],
+      },
+      execute: (input) async {
+        final prompt = (input['prompt'] as String?)?.trim() ?? '';
+        if (prompt.isEmpty) {
+          return const ToolResult.fail(
+            'A description of the video is required.',
+          );
+        }
+        final seconds = (input['seconds'] as String?)?.trim();
+        final size = (input['size'] as String?)?.trim();
+        try {
+          final media = await mediaGeneration.generateVideo(
+            prompt: prompt,
+            seconds: seconds == null || seconds.isEmpty ? '4' : seconds,
+            size: size == null || size.isEmpty ? '1280x720' : size,
+          );
+          final name =
+              'generated_video_${DateTime.now().millisecondsSinceEpoch}.${media.extension}';
+          final record = await attachments.store(
+            name: name,
+            bytes: media.bytes,
+            mimeType: media.mimeType,
+            kind: 'video',
+            summary: media.prompt,
+            source: 'generated_media',
+          );
+          return ToolResult.ok({
+            'generated': [
+              {
+                ...record.toAgentJson(),
+                'file_path': record.filePath,
+                'prompt': media.prompt,
+                'model': media.model,
+              },
+            ],
+            'open': '/files',
+          });
+        } on MediaGenerationException catch (e) {
+          return ToolResult.fail(e.message);
+        } catch (_) {
+          return const ToolResult.fail(
+            'Video generation failed. Check the media service '
+            'settings and try again.',
+          );
+        }
+      },
+    ),
+  ];
+
   // ------------------------------------------------------------ workflows --
 
   List<AgentTool> _workflowTools() => WorkflowTools(
-        skills: workflowSkills,
-        // Looked up at call time: the registry is still being filled when
-        // these tools are built.
-        toolExists: _tools.containsKey,
-        domainOf: (tool) => _domainByTool[tool],
-        apiConnections: apiConnections,
-      ).build();
+    skills: workflowSkills,
+    // Looked up at call time: the registry is still being filled when
+    // these tools are built.
+    toolExists: _tools.containsKey,
+    domainOf: (tool) => _domainByTool[tool],
+    apiConnections: apiConnections,
+  ).build();
 
   // ------------------------------------------------------------ follow-up --
 
   /// Open questions for the user, kept where the voice session and the
   /// follow-up notifications find them.
-  late final FollowUpStore followUps = FollowUpStore(SettingsRepository(database));
+  late final FollowUpStore followUps = FollowUpStore(
+    SettingsRepository(database),
+  );
 
   List<AgentTool> _followUpTools() => [
     AgentTool(
@@ -823,18 +1027,21 @@ class ToolRegistry {
         if (title.isEmpty || question.isEmpty) {
           return const ToolResult.fail('title and question are required');
         }
-        final saved = await followUps.add(FollowUpQuestion(
-          id: 'fu_${DateTime.now().microsecondsSinceEpoch}',
-          title: title,
-          question: question,
-          details: (input['details'] as String? ?? '').trim(),
-          reason: (input['reason'] as String? ?? 'unclear').trim(),
-          createdAt: DateTime.now(),
-        ));
+        final saved = await followUps.add(
+          FollowUpQuestion(
+            id: 'fu_${DateTime.now().microsecondsSinceEpoch}',
+            title: title,
+            question: question,
+            details: (input['details'] as String? ?? '').trim(),
+            reason: (input['reason'] as String? ?? 'unclear').trim(),
+            createdAt: DateTime.now(),
+          ),
+        );
         return ToolResult.ok({
           'id': saved.id,
           'saved': true,
-          'note': 'The user will be asked. Do not create the item until '
+          'note':
+              'The user will be asked. Do not create the item until '
               'they answer.',
         });
       },
@@ -953,7 +1160,8 @@ class ToolRegistry {
             if (page.title.isNotEmpty) 'title': page.title,
             'text': page.text,
             if (page.truncated)
-              'note': 'The page was longer than this; only the start is '
+              'note':
+                  'The page was longer than this; only the start is '
                   'shown.',
           });
         } on WebSearchException catch (e) {
@@ -1346,7 +1554,9 @@ class ToolRegistry {
       name: 'list_files',
       description:
           'Lists files the user has stored, newest first, with their ids '
-          'so you can read or delete one.',
+          'so you can read, delete, or hand one on. Generated images and '
+          'videos are stored files too - use their ids with share_file '
+          'or send_whatsapp(file_id) to send or post one.',
       permission: 'files.read',
       inputSchema: {
         'type': 'object',
@@ -1403,6 +1613,82 @@ class ToolRegistry {
         return deleted
             ? ToolResult.ok({'deleted': input['id']})
             : const ToolResult.fail('No stored file with that id.');
+      },
+    ),
+    AgentTool(
+      name: 'share_file',
+      description:
+          'Hands a stored file - a generated image or video, or anything '
+          'stored with store_file - to another app so the user can send or '
+          'post it. HIGH RISK: only when the user explicitly asks, and show '
+          'them the exact file and destination BEFORE calling this. Give the '
+          'file_id from list_files or from a generate_image / generate_video '
+          'result. With `app` (a package name, e.g. "com.whatsapp" or '
+          '"com.instagram.android") the file goes straight to that app\'s '
+          'share flow; without it the phone\'s share sheet opens and the user '
+          'picks. Either way the user still chooses the destination and taps '
+          'Send or Post - never say the file was sent unless the user did it. '
+          'Needs the app in front of you, so scheduled runs cannot use it.',
+      permission: 'files.write',
+      requiresConfirmation: true,
+      inputSchema: {
+        'type': 'object',
+        'properties': {
+          'file_id': {
+            'type': 'string',
+            'description':
+                'Id of the stored file, from list_files or a '
+                'generate_image / generate_video result',
+          },
+          'app': {
+            'type': 'string',
+            'description':
+                'Optional package name to send to directly, e.g. '
+                '"com.whatsapp" or "com.instagram.android". Omit for the '
+                'system share sheet.',
+          },
+          'text': {
+            'type': 'string',
+            'description': 'Optional caption that goes with the file',
+          },
+        },
+        'required': ['file_id'],
+      },
+      execute: (input) async {
+        final unattended = _executing.isUnattended;
+        if (unattended) {
+          return const ToolResult.fail(
+            'Sharing needs the phone in front of you - a share sheet '
+            'cannot be opened from a scheduled run.',
+          );
+        }
+        final record = await attachments.getById(input['file_id'] as String);
+        if (record == null) {
+          return const ToolResult.fail('No stored file with that id.');
+        }
+        final app = (input['app'] as String?)?.trim();
+        final text = (input['text'] as String?)?.trim();
+        final outcome = await phoneBridge.shareFile(
+          filePath: record.filePath,
+          mimeType: record.mimeType,
+          targetPackage: (app == null || app.isEmpty) ? null : app,
+          text: (text == null || text.isEmpty) ? null : text,
+        );
+        if (outcome.isFailure) {
+          return ToolResult.fail(
+            outcome.error ?? 'The file could not be shared.',
+          );
+        }
+        return ToolResult.ok({
+          'shared': false,
+          'share_opened': true,
+          'file_id': record.id,
+          'name': record.name,
+          if (app != null && app.isNotEmpty) 'app': app,
+          'note':
+              'A share sheet opened with ${record.name} attached - pick '
+              'where to send it and tap Send or Post.',
+        });
       },
     ),
   ];
@@ -1512,9 +1798,31 @@ class ToolRegistry {
   /// Words that say where to look rather than what to look for. Matching
   /// "my" or "chat" against every message would return the whole inbox.
   static const _searchStopWords = {
-    'the', 'a', 'an', 'and', 'or', 'of', 'in', 'on', 'for', 'to', 'my',
-    'any', 'all', 'about', 'with', 'from', 'chat', 'chats', 'message',
-    'messages', 'today', 'yesterday', 'teams', 'whatsapp', 'search',
+    'the',
+    'a',
+    'an',
+    'and',
+    'or',
+    'of',
+    'in',
+    'on',
+    'for',
+    'to',
+    'my',
+    'any',
+    'all',
+    'about',
+    'with',
+    'from',
+    'chat',
+    'chats',
+    'message',
+    'messages',
+    'today',
+    'yesterday',
+    'teams',
+    'whatsapp',
+    'search',
   };
 
   static String _excerpt(String text, int max) =>
@@ -1683,7 +1991,9 @@ class ToolRegistry {
         if (mediaId != null && mediaId.isNotEmpty) {
           final mediaRepository = chatMessages.mediaRepository;
           if (mediaRepository == null) {
-            return const ToolResult.fail('This build has no chat media storage.');
+            return const ToolResult.fail(
+              'This build has no chat media storage.',
+            );
           }
           final media = await mediaRepository.get(mediaId);
           if (media == null) {
@@ -2330,16 +2640,21 @@ class ToolRegistry {
             'Sends a WhatsApp message to a person. HIGH RISK: only when the '
             'user explicitly asks, and show them the exact recipient and '
             'wording BEFORE calling this. "to" is a contact name, a chat '
-            'name as list_chats reports it, or a phone number. WhatsApp has '
-            'no send API for personal accounts, so read the result '
-            'carefully: "sent" means it went through the chat\'s own '
-            'notification reply (only possible while that chat has an '
-            'unread message in the shade); "composer_opened" means WhatsApp '
-            'was opened with the message typed in and the USER must tap '
-            'Send; "notified" (scheduled runs) means a one-tap notification '
-            'was posted. Tell the user exactly which happened - never say '
-            'it was sent unless sent is true. Scheduled jobs need '
-            'outbound_grants including "send_whatsapp".',
+            'name as list_chats reports it, or a phone number. With '
+            '`file_id` (a stored file, e.g. a just-generated image) the '
+            'file goes with the message instead: WhatsApp opens with it '
+            'attached and the user picks the chat and taps Send - the '
+            'direct-reply and scheduled routes are text-only, so a file '
+            'needs the phone in front of you. WhatsApp has no send API '
+            'for personal accounts, so read the result carefully: "sent" '
+            'means it went through the chat\'s own notification reply '
+            '(only possible while that chat has an unread message in the '
+            'shade); "composer_opened" means WhatsApp was opened with '
+            'the message typed in and the USER must tap Send; "notified" '
+            '(scheduled runs) means a one-tap notification was posted. '
+            'Tell the user exactly which happened - never say it was '
+            'sent unless sent is true. Scheduled jobs need outbound_grants '
+            'including "send_whatsapp".',
         permission: 'messages.send',
         requiresConfirmation: true,
         inputSchema: {
@@ -2356,14 +2671,62 @@ class ToolRegistry {
                   'When the contact has several numbers: which '
                   'one (Mobile, Home, Work, ...)',
             },
+            'file_id': {
+              'type': 'string',
+              'description':
+                  'Optional: id of a stored file (from list_files or a '
+                  'generate_image / generate_video result) to attach. '
+                  'The text then becomes a caption; the user picks the '
+                  'chat in WhatsApp.',
+            },
           },
-          'required': ['to', 'text'],
+          'required': ['to'],
         },
         execute: (input) async {
           // First statement on purpose - see [_executing].
           final unattended = _executing.isUnattended;
           final to = (input['to'] as String).trim();
-          final text = (input['text'] as String).trim();
+          final text = (input['text'] as String?)?.trim() ?? '';
+          final fileId = (input['file_id'] as String?)?.trim();
+
+          // With a file the message goes through WhatsApp's share flow:
+          // the file attached, the user picks the chat and taps Send. The
+          // text-only routes below (notification reply, wa.me composer)
+          // cannot carry a file.
+          if (fileId != null && fileId.isNotEmpty) {
+            if (unattended) {
+              return const ToolResult.fail(
+                'Sending a file needs the phone in front of you - '
+                'WhatsApp\'s share sheet cannot be opened from a '
+                'scheduled run.',
+              );
+            }
+            final record = await attachments.getById(fileId);
+            if (record == null) {
+              return const ToolResult.fail('No stored file with that id.');
+            }
+            final outcome = await phoneBridge.shareFile(
+              filePath: record.filePath,
+              mimeType: record.mimeType,
+              targetPackage: 'com.whatsapp',
+              text: text.isEmpty ? null : text,
+            );
+            if (outcome.isFailure) {
+              return ToolResult.fail(
+                outcome.error ?? 'WhatsApp could not be opened.',
+              );
+            }
+            return ToolResult.ok({
+              'sent': false,
+              'composer_opened': true,
+              'file_id': record.id,
+              'name': record.name,
+              'note':
+                  'WhatsApp opened with ${record.name} attached - choose '
+                  'the chat and tap Send. (With a file, the chat is chosen '
+                  'in WhatsApp, not by Exa.)',
+            });
+          }
           if (text.isEmpty) {
             return const ToolResult.fail('The message is empty.');
           }
@@ -3683,8 +4046,9 @@ class ToolRegistry {
             return false;
           }
           return grant == tool ||
-              RegExp(r'^[a-z_]+:[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$')
-                  .hasMatch(grant);
+              RegExp(
+                r'^[a-z_]+:[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$',
+              ).hasMatch(grant);
         }).toSet();
         // A workflow job runs a saved workflow by name, so what it may send
         // is read from the workflow's own steps rather than trusted to the
@@ -3705,13 +4069,15 @@ class ToolRegistry {
             return ToolResult.fail(
               workflowName.isEmpty
                   ? 'workflow jobs need "workflow": the name of the saved '
-                      'workflow (see list_workflows).'
+                        'workflow (see list_workflows).'
                   : 'There is no enabled workflow named "$workflowName". '
-                      'Check list_workflows.',
+                        'Check list_workflows.',
             );
           }
-          final plan = await WorkflowGrantPlan.of(workflow,
-              connections: apiConnections);
+          final plan = await WorkflowGrantPlan.of(
+            workflow,
+            connections: apiConnections,
+          );
           final missing = plan.missingFrom(grants);
           if (missing.isNotEmpty) {
             return ToolResult.fail(
@@ -3746,7 +4112,8 @@ class ToolRegistry {
           name: input['name'] as String,
           jobType: jobType,
           scheduleRule: scheduleRule,
-          description: workflowName ??
+          description:
+              workflowName ??
               (instructions.isNotEmpty
                   ? instructions
                   : input['description'] as String?),

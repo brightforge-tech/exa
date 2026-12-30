@@ -24,6 +24,11 @@ class AgentTool {
 
   final Future<ToolResult> Function(Map<String, Object?> input) execute;
 
+  /// How long this tool may run before the registry's backstop kills it.
+  /// Null uses the registry default (100 s). Slow-but-legitimate tools
+  /// (image/video generation, which can take minutes) declare their own.
+  final Duration? timeout;
+
   const AgentTool({
     required this.name,
     required this.description,
@@ -32,14 +37,15 @@ class AgentTool {
     this.confirmOncePerTurn = false,
     required this.permission,
     required this.execute,
+    this.timeout,
   });
 
   /// Claude API tool definition.
   Map<String, Object?> toApiJson() => {
-        'name': name,
-        'description': description,
-        'input_schema': inputSchema,
-      };
+    'name': name,
+    'description': description,
+    'input_schema': inputSchema,
+  };
 
   /// Minimal structural validation against the schema: required keys present
   /// and primitive types match. Returns an error message or null when valid.
@@ -53,7 +59,7 @@ class AgentTool {
     }
     final properties =
         (inputSchema['properties'] as Map?)?.cast<String, Object?>() ??
-            const {};
+        const {};
     for (final entry in input.entries) {
       final spec = properties[entry.key];
       if (spec is! Map) continue;
@@ -88,25 +94,25 @@ class ToolResult {
   final String? navigateTo;
 
   const ToolResult.ok(this.data, {this.navigateTo})
-      : success = true,
-        error = null,
-        wasDenied = false;
+    : success = true,
+      error = null,
+      wasDenied = false;
 
   const ToolResult.fail(this.error)
-      : success = false,
-        data = null,
-        navigateTo = null,
-        wasDenied = false;
+    : success = false,
+      data = null,
+      navigateTo = null,
+      wasDenied = false;
 
   /// Refused before execution by the capability gate (an unattended run
   /// reaching for something it may not do) or by the user declining a
   /// confirmation. Distinguished from a failure so the execution report can
   /// say "skipped, not allowed" rather than "tried and broke".
   const ToolResult.denied(this.error)
-      : success = false,
-        data = null,
-        navigateTo = null,
-        wasDenied = true;
+    : success = false,
+      data = null,
+      navigateTo = null,
+      wasDenied = true;
 
   /// True when the action was refused rather than attempted.
   final bool wasDenied;
