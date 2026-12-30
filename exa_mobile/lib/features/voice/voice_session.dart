@@ -749,6 +749,7 @@ class VoiceSessionController extends ChangeNotifier {
     Duration? noSpeechFor,
   }) async {
     if (_ended) return null;
+    DateTime? firstWords;
     partial = initial ?? '';
     _set(VoicePhase.listening);
     final heard = await _utterances.listen(
@@ -772,13 +773,27 @@ class VoiceSessionController extends ChangeNotifier {
       onWords: (text) {
         partial = text;
         _lastWords = DateTime.now();
+        firstWords ??= _lastWords;
         notifyListeners();
       },
     );
     partial = '';
     _timing('heard', heard ?? '(nothing)');
     if (heard == null) return null;
-    final said = NativeListening.stripWake(heard);
+    final mine = _playback == null
+        ? heard
+        : _playback!.userTurn(heard,
+            interrupted: initial != null, firstWords: firstWords);
+    if (mine == null) {
+      // Only Exa's own reply, heard back: not a turn. Keep listening.
+      _timing('dropped own reply');
+      return _listen(
+        fastSchedule: fastSchedule,
+        announcement: announcement,
+        noSpeechFor: noSpeechFor,
+      );
+    }
+    final said = NativeListening.stripWake(mine);
     // Spoken approvals and announcement replies must be classified verbatim.
     return fastSchedule && !announcement ? _profile.interpret(said) : said;
   }

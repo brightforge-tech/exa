@@ -191,6 +191,7 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
     final servers = _servers;
     _turn = servers == null ? null : VoiceTurn(servers.reply);
     setState(() => _listening = true);
+    DateTime? firstWords;
     final heard = await _utterances.listen(
       needsMoreTime: _profile.needsMoreTime,
       initial: initial,
@@ -210,6 +211,7 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
                   .read(chatControllerProvider.notifier)
                   .isScheduleRead(_withSpeech(words))),
       onWords: (words) {
+        firstWords ??= DateTime.now();
         if (!mounted) return;
         final text = _withSpeech(words);
         _inputController.value = TextEditingValue(
@@ -225,9 +227,23 @@ class _AssistantScreenState extends ConsumerState<AssistantScreen> {
       await _endConversation();
       return;
     }
+    final playback = _playback;
+    final mine = playback == null
+        ? heard
+        : playback.userTurn(heard,
+            interrupted: initial != null, firstWords: firstWords);
+    if (mine == null && _inputController.text == _withSpeech(heard)) {
+      // Only Exa's own reply, heard back: not a message. Keep listening.
+      _inputController.value = TextEditingValue(
+        text: _speechBase,
+        selection: TextSelection.collapsed(offset: _speechBase.length),
+      );
+      await _conversationTurn();
+      return;
+    }
     // Preserve typed text and any edits made after the last partial result.
     if (_inputController.text == _withSpeech(heard)) {
-      final text = _withSpeech(_profile.interpret(heard));
+      final text = _withSpeech(_profile.interpret(mine ?? heard));
       _inputController.value = TextEditingValue(
         text: text,
         selection: TextSelection.collapsed(offset: text.length),

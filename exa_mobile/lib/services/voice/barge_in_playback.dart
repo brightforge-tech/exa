@@ -51,6 +51,27 @@ class BargeInPlayback {
   final SpeechOutput _speech;
   Completer<bool>? _stop;
 
+  String? _reply;
+  DateTime? _replyEnded;
+
+  /// How long after Exa stops its last words may still be arriving.
+  static const _tail = Duration(milliseconds: 1500);
+
+  /// The last check before [heard] becomes the user's turn: what is left of
+  /// it without Exa's latest reply, or null when it was only that reply and
+  /// must be dropped. Only looks at a turn that began over the reply
+  /// ([interrupted]) or right behind it - later, the same words are the
+  /// user's own answer. [firstWords] is when the turn's first words came.
+  String? userTurn(String heard, {bool interrupted = false, DateTime? firstWords}) {
+    final reply = _reply, ended = _replyEnded;
+    if (reply == null || ended == null) return heard;
+    if (!interrupted &&
+        (firstWords == null || firstWords.difference(ended) > _tail)) {
+      return heard;
+    }
+    return withoutReply(heard, reply);
+  }
+
   /// Stops listening for interruptions; [play] returns null.
   void cancel() {
     final stop = _stop;
@@ -69,14 +90,74 @@ class BargeInPlayback {
     'sixteen', 'seventeen', 'eighteen', 'nineteen', 'twenty',
   ];
 
-  /// [_words] as a recogniser writes them: Exa's text says "3:00 PM", the
-  /// recogniser hears "three pm".
+  static const _tens = [
+    '', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy',
+    'eighty', 'ninety',
+  ];
+
+  static const _ordinals = {
+    'one': 'first', 'two': 'second', 'three': 'third', 'five': 'fifth',
+    'eight': 'eighth', 'nine': 'ninth', 'twelve': 'twelfth',
+  };
+
+  static const _written = {
+    'jan': 'january', 'feb': 'february', 'mar': 'march', 'apr': 'april',
+    'jun': 'june', 'jul': 'july', 'aug': 'august', 'sep': 'september',
+    'sept': 'september', 'oct': 'october', 'nov': 'november',
+    'dec': 'december', 'mon': 'monday', 'tue': 'tuesday',
+    'wed': 'wednesday', 'thu': 'thursday', 'fri': 'friday',
+    r'$': ' dollars ', '%': ' percent ', '&': ' and ',
+  };
+
+  /// A number as it is read out: 31 is "thirty one", 2026 "twenty twenty
+  /// six", 0 to 99 in a time "oh five".
+  static String _number(int n) {
+    if (n <= 20) return _numbers[n];
+    if (n < 100) {
+      return n % 10 == 0 ? _tens[n ~/ 10] : '${_tens[n ~/ 10]} ${_numbers[n % 10]}';
+    }
+    String rest(int r) => r == 0 ? '' : ' ${_number(r)}';
+    if (n < 1000) return '${_numbers[n ~/ 100]} hundred${rest(n % 100)}';
+    if (n < 10000) {
+      final inPairs = n % 1000 >= 100 || n % 1000 >= 10 && n < 3000;
+      if (inPairs) {
+        return n % 100 == 0
+            ? '${_number(n ~/ 100)} hundred'
+            : '${_number(n ~/ 100)} ${n % 100 < 10 ? 'oh ' : ''}'
+                '${_number(n % 100)}';
+      }
+      return '${_numbers[n ~/ 1000]} thousand${rest(n % 1000)}';
+    }
+    return n.toString().split('').map((d) => _numbers[int.parse(d)]).join(' ');
+  }
+
+  static String _ordinal(int n) {
+    final words = _number(n).split(' ');
+    final last = words.removeLast();
+    return [
+      ...words,
+      _ordinals[last] ??
+          (last.endsWith('y')
+              ? '${last.substring(0, last.length - 1)}ieth'
+              : '${last}th'),
+    ].join(' ');
+  }
+
+  /// [_words] as a recogniser writes them: Exa's text says "Dec 31 at 3:00
+  /// PM", the recogniser hears "december thirty one at three pm".
   static String _spoken(String text) => _words(text
-      .replaceAllMapped(RegExp(r'\b(\d{1,2}):00\b'), (m) => m[1]!)
-      .replaceAllMapped(RegExp(r'\b\d{1,2}\b'), (m) {
-        final n = int.parse(m[0]!);
-        return n < _numbers.length ? _numbers[n] : m[0]!;
-      }));
+      .replaceAllMapped(RegExp(r'(\d),(?=\d{3}\b)'), (m) => m[1]!)
+      .replaceAllMapped(RegExp(r'\b(\d{1,2}):(\d{2})\b'), (m) {
+        final minutes = int.parse(m[2]!);
+        return minutes == 0
+            ? m[1]!
+            : '${m[1]} ${minutes < 10 ? 'oh ' : ''}$minutes';
+      })
+      .replaceAllMapped(RegExp(r'(\d{1,4})(?:st|nd|rd|th)\b'),
+          (m) => _ordinal(int.parse(m[1]!)))
+      .replaceAllMapped(RegExp(r'\d{1,9}'), (m) => ' ${_number(int.parse(m[0]!))} ')
+      .replaceAllMapped(RegExp(r'\b[A-Za-z]{3,4}\b|[$%&]'),
+          (m) => _written[m[0]!.toLowerCase()] ?? m[0]!));
 
   static const _stopWords = {
     'stop',
@@ -165,6 +246,81 @@ class BargeInPlayback {
     return shared / list.length >= 0.8;
   }
 
+  /// Words that change what a repeated sentence asks: "don't set the
+  /// reminder for Thursday" is the user, however much of it Exa just said.
+  static const _changes = {
+    'no', 'not', "don't", 'dont', 'never', 'stop', 'wait', 'cancel',
+    'delete', 'remove', 'change', 'move', 'instead', 'actually', 'why',
+    'what', 'when', 'where', 'who', 'how', 'which',
+  };
+
+  /// What the user said in [heard], with Exa's own sentence taken off the
+  /// front - or null when that was all of it.
+  ///
+  /// [isEcho] asks whether the words are Exa's; this asks whether they run
+  /// in Exa's order, which holds up when several are misheard and when the
+  /// user starts talking at the end of it.
+  static String? withoutReply(String heard, String spoken) {
+    final raw = heard.trim().split(RegExp(r'\s+'));
+    final said = _spoken(spoken).split(' ');
+    // Each heard token with the written word it came from ("31" is two).
+    final tokens = [
+      for (final (i, word) in raw.indexed)
+        for (final t in _spoken(word).split(' '))
+          if (t.isNotEmpty) (t, i),
+    ];
+    if (tokens.length < 4) return heard.trim();
+    var best = 0, bestLast = -1;
+    for (var start = 0; start < said.length; start++) {
+      // It may begin with one word heard wrong or out of nowhere.
+      if (!_near(tokens[0].$1, said[start]) &&
+          !_near(tokens[1].$1, said[start])) {
+        continue;
+      }
+      var at = start, matched = 0, last = -1, misses = 0;
+      for (var i = 0; i < tokens.length && misses <= 2; i++) {
+        var found = -1;
+        for (var k = at; k < said.length && k <= at + 3; k++) {
+          if (_near(tokens[i].$1, said[k])) {
+            found = k;
+            break;
+          }
+        }
+        if (found < 0) {
+          misses++;
+        } else {
+          matched++;
+          misses = 0;
+          last = i;
+          at = found + 1;
+        }
+      }
+      if (matched > best) (best, bestLast) = (matched, last);
+    }
+    if (best < 4 || best / (bestLast + 1) < 0.7) return heard.trim();
+    final own = {for (final w in said) w};
+    if (tokens
+        .take(bestLast + 1)
+        .any((t) => _changes.contains(t.$1) && !own.contains(t.$1))) {
+      return heard.trim();
+    }
+    final rest = raw.skip(tokens[bestLast].$2 + 1).join(' ');
+    final words = _words(rest);
+    if (words.isEmpty) return null;
+    final meant = _stopWords.contains(words) ||
+        _pauses.contains(words) ||
+        words.split(' ').any((w) => _changes.contains(w)) ||
+        newWords(rest, spoken) >= 2;
+    return meant ? rest : null;
+  }
+
+  static bool _near(String a, String b) {
+    if (a == b) return true;
+    if (a.length < 4 || b.length < 4) return false;
+    final slack = a.length >= 7 ? 2 : 1;
+    return _distance(a, b, slack) <= slack;
+  }
+
   /// What [heard], said over [spoken], asks for - or null to keep talking.
   static Interruption? classify(
     String heard,
@@ -173,9 +329,12 @@ class BargeInPlayback {
     bool allowSchedule = true,
     bool announcement = false,
   }) {
-    final words = _words(heard);
     // Exa's own words first: a reply that says "wait" must not pause itself.
-    if (words.isEmpty || isEcho(heard, spoken)) return null;
+    if (_words(heard).isEmpty || isEcho(heard, spoken)) return null;
+    final mine = withoutReply(heard, spoken);
+    if (mine == null) return null;
+    heard = mine;
+    final words = _words(heard);
     if (_stopWords.contains(words)) {
       return const Interruption(InterruptKind.stop);
     }
@@ -265,6 +424,8 @@ class BargeInPlayback {
     String? justSaid,
   }) async {
     final spoken = [?justSaid, SpeechOutput.forSpeech(text)].join(' ');
+    _reply = spoken;
+    _replyEnded = null;
     final stop = _stop = Completer<bool>();
     Interruption? latest;
     var interrupted = false;
@@ -302,7 +463,15 @@ class BargeInPlayback {
         debugPrint('exa-barge-in final=$isFinal heard="$words" -> $verdict');
       }
       if (verdict == null && !interrupted) {
-        if (words.trim().isEmpty || isEcho(words, spoken)) return;
+        if (words.trim().isEmpty) return;
+        final mine =
+            isEcho(words, spoken) ? null : withoutReply(words, spoken);
+        if (mine == null) {
+          // More of the sentence shows it was Exa: so was its beginning.
+          talking = null;
+          return;
+        }
+        words = mine;
         if (!finished && isFinal) {
           // A finished "okay" over Exa's voice was only listening.
           talking = null;
@@ -370,6 +539,7 @@ class BargeInPlayback {
     } finally {
       settle?.cancel();
       _stop = null;
+      _replyEnded = DateTime.now();
       try {
         await _mic.stop();
       } catch (_) {

@@ -193,6 +193,74 @@ void main() {
     expect(BargeInPlayback.newWords('move it to Friday', reply), 2);
   });
 
+  group('a reply with dates and numbers heard back', () {
+    const set = 'Reminder set for Thursday, December 31, 2026 at 12:00: '
+        '"Get batteries".';
+    // Sent to the assistant as the user's own message on 2026-12-30.
+    const heard = 'The reminder set for Thursday, December thirty one twenty';
+
+    test('does not cut Exa off, at any point in the sentence', () async {
+      final result = playback.play(set, allowSchedule: false);
+      final words = heard.split(' ');
+      for (var n = 1; n <= words.length; n++) {
+        mic.hear(words.take(n).join(' '), n == words.length);
+      }
+      expect(speaker.stops, 0);
+      speaker.finished.complete(true);
+      expect(await result, isNull);
+    });
+
+    test('is dropped, not sent, if it still reaches the turn', () async {
+      final result = playback.play(set, allowSchedule: false);
+      speaker.finished.complete(true);
+      await result;
+      final now = DateTime.now();
+      expect(playback.userTurn(heard, interrupted: true), isNull);
+      expect(playback.userTurn(heard, firstWords: now), isNull);
+      // Long after Exa stopped, the same words are the user's.
+      expect(
+        playback.userTurn(heard,
+            firstWords: now.add(const Duration(seconds: 5))),
+        heard,
+      );
+    });
+
+    test('keeps what the user said after it, or with it', () {
+      String? mine(String words) => BargeInPlayback.withoutReply(words, set);
+      expect(mine('$heard twenty six cancel that'), 'cancel that');
+      expect(mine('$heard make it Friday please'), 'make it Friday please');
+      for (final own in [
+        "Don't set the reminder for Thursday December thirty one",
+        'What about Friday the first instead',
+        'Thursday',
+        'Remind me to call mom on Thursday at nine',
+      ]) {
+        expect(mine(own), own);
+      }
+    });
+
+    test('numbers are compared as they are read out', () {
+      for (final (written, said) in [
+        ('Lunch at 12:45', 'lunch at twelve forty five'),
+        ('Due Jan 21st', 'due january twenty first'),
+        ('It costs 1,250', 'it costs twelve fifty'),
+        ('Room 305 is free', 'room three hundred five is free'),
+        ('Back at 9:05', 'back at nine oh five'),
+        ('In 2005', 'in two thousand five'),
+      ]) {
+        expect(BargeInPlayback.isEcho(said, written), isTrue, reason: written);
+      }
+    });
+  });
+
+  test('a real change to a dated reply still cuts in', () async {
+    final result = playback.play(
+        'Reminder set for Thursday, December 31, 2026 at 12:00.',
+        allowSchedule: false);
+    mic.hear('no make it one thirty on Friday', true);
+    expect((await result)?.text, 'no make it one thirty on Friday');
+  });
+
   test('a misheard echo still counts as echo', () {
     expect(BargeInPlayback.isEcho(
         'at three pm to day on your saved schedule', reply), isTrue);
