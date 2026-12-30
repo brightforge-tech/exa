@@ -133,6 +133,9 @@ class ExaDevicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     ScreenActions.openApp(context, call.argument<String>("package") ?: "")
                 }
                 "screen.screenshot" -> runAsync(result) { ScreenActions.screenshot() }
+                // Waits for the screen and the lock screen: off the main thread.
+                "screen.wake" -> runAsync(result) { ScreenWake.wake(context) }
+                "screen.release" -> runAsync(result) { ScreenWake.release() }
                 // push.* runs a dumpsys and, for the restart, sleeps while
                 // Play services is hidden - neither belongs on the main thread.
                 "push.status" -> runAsync(result) { PushHealth.status(context) }

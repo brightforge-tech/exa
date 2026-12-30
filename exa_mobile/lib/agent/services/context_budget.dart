@@ -147,10 +147,11 @@ class RequestFitter {
             contextWindow: windowTokens,
             reservedOutput: reservedOutput,
           );
-    final fixed = ((TokenEstimator.estimate(system) +
-                TokenEstimator.estimate(jsonEncode(tools))) *
-            estimateScale)
-        .ceil();
+    final fixed =
+        ((TokenEstimator.estimate(system) +
+                    TokenEstimator.estimate(jsonEncode(tools))) *
+                estimateScale)
+            .ceil();
     final forMessages = ceiling - fixed;
 
     // Framing alone over budget: nothing here can fix that, but blanking
@@ -166,9 +167,12 @@ class RequestFitter {
     // rejection.
     final remainingHistory =
         MessageWindow.tokensOf(messages) > allowance && historyCount > 0
-            ? MessageWindow.dropOldestHistory(messages, allowance,
-                historyCount: historyCount)
-            : historyCount;
+        ? MessageWindow.dropOldestHistory(
+            messages,
+            allowance,
+            historyCount: historyCount,
+          )
+        : historyCount;
 
     return (
       size: fixed + MessageWindow.tokensOf(messages),
@@ -207,8 +211,8 @@ class MessageWindow {
       for (final block in content) {
         if (block is Map &&
             block['type'] == 'tool_result' &&
-            block['content'] is String &&
-            block['content'] != placeholder) {
+            block['content'] != placeholder &&
+            (block['content'] is String || block['content'] is List)) {
           block['content'] = placeholder;
           changed = true;
         }
@@ -256,17 +260,89 @@ class MessageWindow {
     return remaining;
   }
 
-  static int _tokens(List<Map<String, Object?>> messages) =>
-      tokensOf(messages);
+  static int _tokens(List<Map<String, Object?>> messages) => tokensOf(messages);
 
   static int tokensOf(List<Map<String, Object?>> messages) {
     var total = 0;
     for (final message in messages) {
       final content = message['content'];
+      if (content is String) {
+        total += TokenEstimator.estimate(content);
+        continue;
+      }
+      final images = <Object?>[];
       total += TokenEstimator.estimate(
-          content is String ? content : jsonEncode(content));
+        jsonEncode(_withoutImageData(content, images)),
+      );
+      total += images.length * imageTokens;
     }
     return total;
+  }
+
+  /// What one picture costs a vision model, roughly. A phone screenshot
+  /// (Exa scales them to at most 1440 px tall) comes to about a thousand
+  /// image tokens on the Qwen and Claude encoders; this errs high.
+  ///
+  /// Counting the picture's base64 as text instead (hundreds of thousands
+  /// of "tokens") made every screenshot look like a full context and
+  /// blanked the rest of the conversation to make room for it.
+  static const imageTokens = 1600;
+
+  /// [content] with each image block's data left out, for estimating; the
+  /// image blocks found are added to [images].
+  static Object? _withoutImageData(Object? content, List<Object?> images) {
+    if (content is List) {
+      return [for (final item in content) _withoutImageData(item, images)];
+    }
+    if (content is Map) {
+      if (content['type'] == 'image') {
+        images.add(content);
+        return const {'type': 'image'};
+      }
+      return {
+        for (final entry in content.entries)
+          entry.key: _withoutImageData(entry.value, images),
+      };
+    }
+    return content;
+  }
+
+  /// Note left where an older picture was taken out.
+  static const imageDropped =
+      '[older picture removed to keep the request small - take a new one '
+      'if you need to see it again]';
+
+  /// Keeps only the newest [keep] pictures in tool results, replacing older
+  /// ones with [imageDropped]. Their text notes stay.
+  ///
+  /// A screen job takes a screenshot whenever the element list is not
+  /// enough, and every step re-sends the whole conversation: twenty
+  /// screenshots would be twenty pictures for the model to look at again on
+  /// every step, for no gain - the screen they showed is gone.
+  static void keepLatestImages(
+    List<Map<String, Object?>> messages, {
+    int keep = 2,
+  }) {
+    var seen = 0;
+    for (var i = messages.length - 1; i >= 0; i--) {
+      final content = messages[i]['content'];
+      if (content is! List) continue;
+      for (var j = content.length - 1; j >= 0; j--) {
+        final block = content[j];
+        if (block is! Map || block['type'] != 'tool_result') continue;
+        final inner = block['content'];
+        if (inner is! List) continue;
+        for (var k = inner.length - 1; k >= 0; k--) {
+          final part = inner[k];
+          if (part is Map && part['type'] == 'image') {
+            seen++;
+            if (seen > keep) {
+              inner[k] = const {'type': 'text', 'text': imageDropped};
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -311,7 +387,8 @@ class ToolResultBudget {
               'showing': kept,
               'total': full,
               'remaining': full - kept,
-              'next_step': 'Handle these first, then call this tool again '
+              'next_step':
+                  'Handle these first, then call this tool again '
                   'for the next batch.',
             },
           };
@@ -375,8 +452,10 @@ class ToolResultBudget {
   /// as always; otherwise the largest list inside a nested map. An API
   /// result keeps its records under `result.data`, and with no top-level
   /// list it used to fall through to clipping the encoded JSON mid-record.
-  static List<String>? _largestListPath(Map<String, Object?> map,
-      [int depth = 0]) {
+  static List<String>? _largestListPath(
+    Map<String, Object?> map, [
+    int depth = 0,
+  ]) {
     final top = _largestListKey(map);
     if (top != null) return [top];
     if (depth + 1 >= _maxListDepth) return null;
@@ -407,7 +486,10 @@ class ToolResultBudget {
 
   /// [map] with the list at [path] replaced, every map on the way copied.
   static Map<String, Object?> _withList(
-      Map<String, Object?> map, List<String> path, List<Object?> list) {
+    Map<String, Object?> map,
+    List<String> path,
+    List<Object?> list,
+  ) {
     if (path.length == 1) return {...map, path.first: list};
     final inner = (map[path.first] as Map).cast<String, Object?>();
     return {...map, path.first: _withList(inner, path.sublist(1), list)};
@@ -491,7 +573,9 @@ class HistoryBudget {
     int keepRecent = minimumRecentMessages,
   }) {
     var total = messages.fold<int>(
-        0, (sum, message) => sum + _tokensOf(message));
+      0,
+      (sum, message) => sum + _tokensOf(message),
+    );
     if (total <= maxTokens) return messages;
 
     final floor = keepRecent < 1 ? 1 : keepRecent;
@@ -505,6 +589,7 @@ class HistoryBudget {
   static int _tokensOf(Map<String, Object?> message) {
     final content = message['content'];
     return TokenEstimator.estimate(
-        content is String ? content : jsonEncode(content));
+      content is String ? content : jsonEncode(content),
+    );
   }
 }

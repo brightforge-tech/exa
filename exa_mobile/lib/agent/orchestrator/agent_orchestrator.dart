@@ -273,7 +273,8 @@ class AgentOrchestrator {
   static const int maxUserActionToolCalls = 24;
   static const int maxScopeExpansionCalls = 2;
 
-  /// Backstop on model round trips so a pathological loop can't run forever.
+  /// Backstop on model round trips in a conversation, so a pathological
+  /// loop can't run forever. Scheduled runs have none (see the tool loop).
   static const int _maxLoopIterations = 12;
 
   /// What a turn gets when routing produced nothing and the full registry
@@ -1470,6 +1471,17 @@ class AgentOrchestrator {
     // it. Everything that ran, ran fine - the request is simply unfinished,
     // which is a different thing from a failure and needs its own counter.
     var turnCapped = false;
+    // A scheduled run that works on the screen first wakes the phone (it is
+    // usually off when the job comes due) and lets it sleep again at the
+    // end, in the finally below.
+    var screenWoken = false;
+    Future<String?> wakeScreenFor(String toolName) async {
+      if (!isUnattended || !_screenToolNames.contains(toolName)) return null;
+      screenWoken = true;
+      final woke = await registry.deviceControl.screen.wake();
+      return woke.ok ? null : (woke.error ?? 'The screen could not be turned on.');
+    }
+
     try {
       var draftText = '';
 
@@ -1516,9 +1528,15 @@ class AgentOrchestrator {
         }
 
         var iterations = 0;
+        // A scheduled job runs until the model says it is done: reading a
+        // whole feed is dozens of steps, and a step cap cut such jobs off
+        // part way. What ends a job that never finishes is its time limit
+        // (JobRunner.runJob), which records and retries it. A conversation
+        // keeps the caps: the user is waiting on the answer.
         while (response.stopReason == 'tool_use' &&
-            userActionToolCalls < maxUserActionToolCalls &&
-            iterations < _maxLoopIterations) {
+            (isUnattended ||
+                (userActionToolCalls < maxUserActionToolCalls &&
+                    iterations < _maxLoopIterations))) {
           iterations++;
 
           // Echo the assistant content (text + thinking + tool_use blocks)
@@ -1554,19 +1572,13 @@ class AgentOrchestrator {
                 result = await _expandDomains(input, activeDomains,
                     wasExactlyScoped: wasExact);
               }
-            } else if (userActionToolCalls >= maxUserActionToolCalls) {
+            } else if (!isUnattended &&
+                userActionToolCalls >= maxUserActionToolCalls) {
               result = const ToolResult.fail(
                   'Action limit reached for this turn. Summarize what was '
                   'done instead of taking further actions.');
-            } else if (attempts.beforeCall(toolName, input) case final stop?) {
-              // The same call, with the same arguments, for the third time.
-              // It will not answer differently.
-              result = ToolResult.fail(stop);
-              unawaited(registry.diagnostics.record(
-                code: 'TOOL_CALL_LOOP_STOPPED',
-                message: 'Stopped a repeated identical call to $toolName.',
-                context: {'tool': toolName},
-              ));
+            } else if (await wakeScreenFor(toolName) case final asleep?) {
+              result = ToolResult.fail(asleep);
             } else {
               userActionToolCalls++;
               // Side-effecting calls get an idempotency key so a repeated
@@ -1723,6 +1735,9 @@ class AgentOrchestrator {
           // re-sends the lot. This blanks the oldest results once the
           // conversation as a whole no longer fits.
           MessageWindow.trim(messages, budget.conversationTokens);
+          // Only the newest pictures stay: a long screen job takes one
+          // screenshot after another, and each is re-sent on every step.
+          MessageWindow.keepLatestImages(messages, keep: 2);
 
           response = await callModel();
         }
@@ -2678,8 +2693,27 @@ class AgentOrchestrator {
           agentTurnId: turnId);
     } finally {
       registry.clearStagedAttachments();
+      if (screenWoken) {
+        try {
+          await registry.deviceControl.screen.releaseWake();
+        } catch (_) {
+          // The hold times out on its own.
+        }
+      }
     }
   }
+
+  /// The tools that read or drive the phone screen. In a scheduled run each
+  /// one wakes the screen first (see `wakeScreenFor` in the tool loop).
+  static const _screenToolNames = {
+    'read_screen',
+    'open_app',
+    'tap_screen',
+    'type_text',
+    'swipe_screen',
+    'press_button',
+    'screen_screenshot',
+  };
 
   /// What the assistant said last in [past], or null.
   static String? _lastAssistantText(List<ChatMessage> past) {

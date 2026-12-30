@@ -128,8 +128,9 @@ class ExaAccessibilityService : AccessibilityService() {
                 val id = nodes.size
                 val map = HashMap<String, Any?>()
                 map["id"] = id
-                if (text.isNotEmpty()) map["text"] = text.take(200)
-                if (desc.isNotEmpty()) map["desc"] = desc.take(200)
+                // Whole: a post's contact details are often at its end.
+                if (text.isNotEmpty()) map["text"] = text
+                if (desc.isNotEmpty()) map["desc"] = desc
                 map["role"] = roleOf(node.className)
                 if (node.isClickable) map["clickable"] = true
                 if (node.isEditable) map["editable"] = true

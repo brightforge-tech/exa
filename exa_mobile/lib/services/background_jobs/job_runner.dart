@@ -150,6 +150,12 @@ class JobRunner {
   /// turn - it takes the deterministic path instead.
   bool _agentTurnInProgress = false;
 
+  /// Jobs this runner is running right now, by id.
+  final Set<String> _runningJobIds = {};
+
+  /// Whether [jobId] is being run by this runner at the moment.
+  bool isRunning(String jobId) => _runningJobIds.contains(jobId);
+
   final AppDatabase _db;
   final JobRepository jobs;
   final TaskRepository tasks;
@@ -320,6 +326,20 @@ class JobRunner {
   }) async {
     // The job's own timeout, unless the caller has less time than that: a
     // worker's remaining budget is a hard ceiling (see [workerBudget]).
+    // One run of a job at a time, wherever it was started. A second one
+    // would share the screen and the AI connection with the first.
+    if (_runningJobIds.contains(job.id) || await jobs.hasLiveRun(job.id)) {
+      await diagnostics.record(
+        code: 'JOB_RUN_SKIPPED_RUNNING',
+        message: "Skipped '${job.name}': it is already running.",
+        context: {'job_id': job.id, 'trigger': triggerSource},
+      );
+      return const JobRunOutcome(
+        success: true,
+        summary: 'Already running.',
+        wasSkipped: true,
+      );
+    }
     final ownTimeout = Duration(seconds: job.timeoutSeconds);
     final cutShort = timeLimit != null && timeLimit < ownTimeout;
     final timeout = cutShort ? timeLimit : ownTimeout;
@@ -348,6 +368,7 @@ class JobRunner {
       );
     }
 
+    _runningJobIds.add(job.id);
     // Records created during this run are stamped with it, so the Job
     // history can show what a run produced and offer to undo exactly that.
     _activeRunId = run.id;
@@ -437,6 +458,7 @@ class JobRunner {
       }
       return JobRunOutcome(success: false, summary: reason);
     } finally {
+      _runningJobIds.remove(job.id);
       _activeRunId = null;
       _activeRunMuted = false;
       _activeRunDeadline = null;
@@ -733,7 +755,17 @@ class JobRunner {
       );
       return null;
     }
-    if (_agentTurnInProgress) return null;
+    if (_agentTurnInProgress) {
+      // A job of the user's own is told why, rather than reported as having
+      // no AI provider (what a null means to the callers below).
+      if (job != null) {
+        throw StateError(
+          'Another scheduled run was already working, and they share the '
+          'one AI connection. This run was skipped and is retried.',
+        );
+      }
+      return null;
+    }
     if (!await _agentTurnAvailable()) {
       await diagnostics.warn(
         code: 'JOB_NO_PROVIDER',

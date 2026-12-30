@@ -770,8 +770,12 @@ void main() {
       });
     });
 
-    final result = await orchestratorWith(mockHttp)
-        .run('Create a task for every line in this list.');
+    // A conversation: scheduled runs have no action limit, only a time
+    // limit (see the tool loop).
+    final result = await orchestratorWith(mockHttp).run(
+      'Create a task for every line in this list.',
+      unattended: false,
+    );
 
     // Exactly the budget executed - nothing beyond it.
     expect(await TaskRepository(database).list(), hasLength(24));

@@ -140,6 +140,23 @@ class FakeScreenControl implements ScreenControl {
   final globals = <String>[];
   final openedApps = <String>[];
   int screenshots = 0;
+  int wakes = 0;
+  int releases = 0;
+
+  /// When set, [wake] fails with this (a phone locked with a PIN).
+  String? wakeError;
+
+  @override
+  Future<DeviceActionResult> wake() async {
+    wakes++;
+    final error = wakeError;
+    return error == null
+        ? const DeviceActionResult(ok: true)
+        : DeviceActionResult(ok: false, error: error);
+  }
+
+  @override
+  Future<void> releaseWake() async => releases++;
 
   @override
   Future<ScreenSnapshot> read() async {

@@ -159,7 +159,10 @@ class JobsScreen extends ConsumerWidget {
               MediaQuery.of(sheetContext).viewPadding.bottom,
               double.infinity)),
         child: StatefulBuilder(
-          builder: (sheetContext, setSheetState) => Padding(
+          // Scrolls: with long instructions and every option showing, the
+          // form is taller than the screen, and the Save button ended up
+          // below it - out of reach.
+          builder: (sheetContext, setSheetState) => SingleChildScrollView(
             padding: const EdgeInsets.all(16),
             child: Column(
               mainAxisSize: MainAxisSize.min,

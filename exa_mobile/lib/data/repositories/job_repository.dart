@@ -496,6 +496,26 @@ class JobRepository {
     return leases;
   }
 
+  /// Whether [jobId] has a run going right now, in any isolate: Running
+  /// with its lease still current. A run whose isolate was killed stops
+  /// counting when its lease runs out.
+  ///
+  /// Every isolate shares this table, which is what makes it the place to
+  /// ask: two runs of a screen job started from different places (a chat
+  /// request and the job service) drove the same screen at once.
+  Future<bool> hasLiveRun(String jobId, {DateTime? now}) async {
+    final at = (now ?? DateTime.now()).toIso8601String();
+    final rows = await _database.db.query(
+      'job_runs',
+      columns: ['id'],
+      where: 'job_id = ? AND status = ? AND lease_until IS NOT NULL '
+          'AND lease_until > ?',
+      whereArgs: [jobId, JobRun.statusRunning, at],
+      limit: 1,
+    );
+    return rows.isNotEmpty;
+  }
+
   Future<List<JobRun>> staleRuns({DateTime? now}) async {
     final at = (now ?? DateTime.now()).toIso8601String();
     final rows = await _database.db.query(

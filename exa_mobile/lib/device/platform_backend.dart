@@ -81,6 +81,12 @@ class _PlatformScreen implements ScreenControl {
 
   @override
   Future<ScreenshotResult> screenshot() async => ScreenshotResult.unavailable;
+
+  @override
+  Future<DeviceActionResult> wake() async => PlatformBackend._notBuilt;
+
+  @override
+  Future<void> releaseWake() async {}
 }
 
 class _PlatformAdmin implements AdminControl {

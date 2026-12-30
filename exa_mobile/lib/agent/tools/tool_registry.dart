@@ -97,6 +97,13 @@ const builtInScreenRoutes = <String, String>{
 };
 
 class ToolRegistry {
+  /// How long run_scheduled_job_now waits for a job before saying it is
+  /// still running. Under the tool time limit (100 s), so a long job is
+  /// reported as started instead of the call timing out - which the model
+  /// took as a failure and retried, starting the job a second time.
+  /// Settable only so tests need not wait a minute.
+  static Duration runNowWait = const Duration(seconds: 60);
+
   ToolRegistry({
     required this.tasks,
     required this.reminders,
@@ -3862,8 +3869,11 @@ class ToolRegistry {
     AgentTool(
       name: 'run_scheduled_job_now',
       description:
-          'Runs a scheduled job immediately and reports the '
-          'result.',
+          'Starts a scheduled job immediately. A short job reports its '
+          'result here; a long one (reading a feed, going through an app) '
+          'keeps running in the background and its result arrives as a '
+          'notification and in Job history. Call it once - calling again '
+          'does not check on it.',
       permission: 'jobs.run',
       inputSchema: {
         'type': 'object',
@@ -3875,7 +3885,28 @@ class ToolRegistry {
       execute: (input) async {
         final job = await jobs.getById(input['id'] as String);
         if (job == null) return const ToolResult.fail('Job not found');
-        final outcome = await jobRunner.runJob(job);
+        if (jobRunner.isRunning(job.id) || await jobs.hasLiveRun(job.id)) {
+          return ToolResult.ok({
+            'already_running': true,
+            'note': "'${job.name}' is already running. Its result arrives "
+                'as a notification and in Job history when it finishes.',
+          });
+        }
+        // Waited for only so long: this call has the tool time limit, and a
+        // job may take many minutes. The run itself is not cut short - it
+        // carries on under its own time limit and reports when done.
+        final outcome = await jobRunner
+            .runJob(job)
+            .then<JobRunOutcome?>((outcome) => outcome)
+            .timeout(runNowWait, onTimeout: () => null);
+        if (outcome == null) {
+          return ToolResult.ok({
+            'still_running': true,
+            'note': "'${job.name}' has started and is still working. Its "
+                'result arrives as a notification and in Job history when '
+                'it finishes.',
+          });
+        }
         return outcome.success
             ? ToolResult.ok({'result': outcome.summary})
             : ToolResult.fail('Job failed: ${outcome.summary}');

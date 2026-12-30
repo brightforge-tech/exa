@@ -40,5 +40,16 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config"/>
         </service>
+
+        <!-- Puts away a lock screen with nothing to enter before a scheduled
+             run works on the screen (ScreenWake.kt). Invisible, and gone
+             from the task list: it only ever asks and closes. -->
+        <activity
+            android:name=".KeyguardDismissActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="com.brightforge.exa.device.unlock"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
     </application>
 </manifest>

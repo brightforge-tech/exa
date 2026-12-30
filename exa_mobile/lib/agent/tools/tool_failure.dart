@@ -77,25 +77,21 @@ class ToolRecoveryPolicy {
   /// How many times one turn may retry the same tool for the same reason.
   static const int maxRetriesPerTool = 1;
 
-  /// Identical calls in a row before the loop is considered stuck. Two is
-  /// enough: the first repeat can be a genuine retry, the third never is.
-  static const int repeatedCallLimit = 3;
-
   RecoveryAction actionFor(ToolFailureKind kind) => switch (kind) {
-        ToolFailureKind.invalidArguments => RecoveryAction.correctAndRetryOnce,
-        // Never ask the model to route around a gate. The refusal is the
-        // answer; the user hears about it.
-        ToolFailureKind.permissionDenied => RecoveryAction.recordAndContinue,
-        ToolFailureKind.authenticationRequired => RecoveryAction.stopAndTellUser,
-        ToolFailureKind.transientNetwork => RecoveryAction.retryAfterBackoff,
-        ToolFailureKind.rateLimited => RecoveryAction.retryAfterBackoff,
-        ToolFailureKind.conflict => RecoveryAction.correctAndRetryOnce,
-        ToolFailureKind.notFound => RecoveryAction.recordAndContinue,
-        ToolFailureKind.noResults => RecoveryAction.reviseSearchOnce,
-        ToolFailureKind.partialSuccess => RecoveryAction.recordAndContinue,
-        ToolFailureKind.permanentFailure => RecoveryAction.abandon,
-        ToolFailureKind.cancelled => RecoveryAction.abandon,
-      };
+    ToolFailureKind.invalidArguments => RecoveryAction.correctAndRetryOnce,
+    // Never ask the model to route around a gate. The refusal is the
+    // answer; the user hears about it.
+    ToolFailureKind.permissionDenied => RecoveryAction.recordAndContinue,
+    ToolFailureKind.authenticationRequired => RecoveryAction.stopAndTellUser,
+    ToolFailureKind.transientNetwork => RecoveryAction.retryAfterBackoff,
+    ToolFailureKind.rateLimited => RecoveryAction.retryAfterBackoff,
+    ToolFailureKind.conflict => RecoveryAction.correctAndRetryOnce,
+    ToolFailureKind.notFound => RecoveryAction.recordAndContinue,
+    ToolFailureKind.noResults => RecoveryAction.reviseSearchOnce,
+    ToolFailureKind.partialSuccess => RecoveryAction.recordAndContinue,
+    ToolFailureKind.permanentFailure => RecoveryAction.abandon,
+    ToolFailureKind.cancelled => RecoveryAction.abandon,
+  };
 
   /// The guidance handed back to the model in place of a bare error, so its
   /// next step matches what the policy already decided.
@@ -145,8 +141,10 @@ class ToolRecoveryPolicy {
         message.contains('invalid') && message.contains('argument')) {
       return ToolFailureKind.invalidArguments;
     }
-    if (message.contains('permission') || message.contains('not allowed') ||
-        message.contains('blocked') || message.contains('declined')) {
+    if (message.contains('permission') ||
+        message.contains('not allowed') ||
+        message.contains('blocked') ||
+        message.contains('declined')) {
       return ToolFailureKind.permissionDenied;
     }
     if (message.contains('sign in') ||
@@ -188,31 +186,16 @@ class ToolRecoveryPolicy {
   }
 }
 
-/// Tracks repeated and failed calls within one turn, so the loop can be
-/// stopped by code rather than by the iteration backstop.
+/// Tracks failed calls within one turn, so a tool that keeps failing the
+/// same way is reported instead of retried.
+///
+/// Identical successful calls are deliberately NOT limited. Screen work is
+/// made of them: "swipe up" then "read the screen" again and again, each one
+/// a different page of the feed even though the arguments never change. A
+/// cap on identical calls stopped every feed-reading job after three
+/// screens. A run that really is stuck is ended by its time limit.
 class ToolAttemptLedger {
   final Map<String, int> _failuresByTool = {};
-  final Map<String, int> _identicalCalls = {};
-
-  /// A stable signature for "the same call again": tool plus arguments.
-  static String signature(String tool, Map<String, Object?> arguments) {
-    final keys = arguments.keys.toList()..sort();
-    return '$tool(${keys.map((k) => '$k=${arguments[k]}').join(',')})';
-  }
-
-  /// Records an attempt and returns the refusal to hand back, or null when
-  /// the call should proceed.
-  String? beforeCall(String tool, Map<String, Object?> arguments) {
-    final key = signature(tool, arguments);
-    final count = (_identicalCalls[key] ?? 0) + 1;
-    _identicalCalls[key] = count;
-    if (count > ToolRecoveryPolicy.repeatedCallLimit) {
-      return 'You have now called $tool with these exact arguments $count '
-          'times. It will not behave differently. Use what you have and '
-          'tell the user what did not work.';
-    }
-    return null;
-  }
 
   void recordFailure(String tool, ToolFailureKind kind) {
     _failuresByTool['$tool:${kind.wireName}'] =
@@ -226,7 +209,6 @@ class ToolAttemptLedger {
       ToolRecoveryPolicy.maxRetriesPerTool;
 
   Map<String, Object?> toJson() => {
-        if (_failuresByTool.isNotEmpty) 'failures': _failuresByTool,
-        'distinct_calls': _identicalCalls.length,
-      };
+    if (_failuresByTool.isNotEmpty) 'failures': _failuresByTool,
+  };
 }

@@ -17,7 +17,7 @@ import 'openai_message_normalizer.dart';
 /// hook ([decorateBody], [unreachableMessage], [streamMessage]).
 abstract class OpenAiCompatibleClient implements AiClient {
   OpenAiCompatibleClient({http.Client? httpClient})
-      : httpClient = httpClient ?? http.Client();
+    : httpClient = httpClient ?? http.Client();
 
   /// Exposed to subclasses so a provider-specific probe (a `/models` check)
   /// can reuse the same connection.
@@ -123,17 +123,16 @@ abstract class OpenAiCompatibleClient implements AiClient {
     List<Map<String, Object?>>? tools,
     int maxTokens = 8192,
     bool deliberate = true,
-  }) =>
-      _sendWithFallback(
-        apiKey: apiKey,
-        model: model,
-        system: system,
-        messages: messages,
-        tools: tools,
-        maxTokens: maxTokens,
-        stream: streamsEveryRequest,
-        deliberate: deliberate,
-      );
+  }) => _sendWithFallback(
+    apiKey: apiKey,
+    model: model,
+    system: system,
+    messages: messages,
+    tools: tools,
+    maxTokens: maxTokens,
+    stream: streamsEveryRequest,
+    deliberate: deliberate,
+  );
 
   /// Sends one request, dropping the optional fields a server refused.
   ///
@@ -186,7 +185,6 @@ abstract class OpenAiCompatibleClient implements AiClient {
     required String? apiKey,
     required Map<String, Object?> body,
   }) async {
-
     // Built before the try: a refusal from [buildHeaders] (no credential) is
     // a configuration error the user can fix, and must not be reported as a
     // network failure.
@@ -197,13 +195,17 @@ abstract class OpenAiCompatibleClient implements AiClient {
     try {
       // Abortable, so a replaced turn stops using the server at once instead
       // of holding it until its answer is written.
-      final request = http.AbortableRequest('POST', chatCompletionsUri,
-          abortTrigger: cancel?.whenCancelled)
-        ..headers.addAll(headers)
-        ..body = jsonEncode(body);
+      final request =
+          http.AbortableRequest(
+              'POST',
+              chatCompletionsUri,
+              abortTrigger: cancel?.whenCancelled,
+            )
+            ..headers.addAll(headers)
+            ..body = jsonEncode(body);
       response = await http.Response.fromStream(
-              await httpClient.send(request))
-          .timeout(requestTimeout);
+        await httpClient.send(request),
+      ).timeout(requestTimeout);
     } on http.RequestAbortedException {
       throw const AiCancelledException();
     } catch (e) {
@@ -215,8 +217,10 @@ abstract class OpenAiCompatibleClient implements AiClient {
     try {
       decoded = (jsonDecode(response.body) as Map).cast<String, Object?>();
     } catch (_) {
-      throw AiException('$serviceName returned an unreadable response '
-          '(HTTP ${response.statusCode})');
+      throw AiException(
+        '$serviceName returned an unreadable response '
+        '(HTTP ${response.statusCode})',
+      );
     }
 
     throwIfError(response.statusCode, decoded);
@@ -240,17 +244,16 @@ abstract class OpenAiCompatibleClient implements AiClient {
     List<Map<String, Object?>>? tools,
     int maxTokens = 8192,
     void Function(String delta)? onText,
-  }) =>
-      _sendWithFallback(
-        apiKey: apiKey,
-        model: model,
-        system: system,
-        messages: messages,
-        tools: tools,
-        maxTokens: maxTokens,
-        stream: true,
-        onText: onText,
-      );
+  }) => _sendWithFallback(
+    apiKey: apiKey,
+    model: model,
+    system: system,
+    messages: messages,
+    tools: tools,
+    maxTokens: maxTokens,
+    stream: true,
+    onText: onText,
+  );
 
   Future<AiResponse> _stream({
     required String? apiKey,
@@ -259,10 +262,14 @@ abstract class OpenAiCompatibleClient implements AiClient {
   }) async {
     final cancel = AiCancelToken.current;
     cancel?.check();
-    final request = http.AbortableRequest('POST', chatCompletionsUri,
-        abortTrigger: cancel?.whenCancelled)
-      ..headers.addAll(buildHeaders(apiKey))
-      ..body = jsonEncode(body);
+    final request =
+        http.AbortableRequest(
+            'POST',
+            chatCompletionsUri,
+            abortTrigger: cancel?.whenCancelled,
+          )
+          ..headers.addAll(buildHeaders(apiKey))
+          ..body = jsonEncode(body);
 
     http.StreamedResponse response;
     try {
@@ -290,8 +297,10 @@ abstract class OpenAiCompatibleClient implements AiClient {
       try {
         decoded = (jsonDecode(raw) as Map).cast<String, Object?>();
       } catch (_) {
-        throw AiException('$serviceName returned an unreadable response '
-            '(HTTP ${response.statusCode})');
+        throw AiException(
+          '$serviceName returned an unreadable response '
+          '(HTTP ${response.statusCode})',
+        );
       }
       throwIfError(response.statusCode, decoded);
       final parsed = fromOpenAiResponse(decoded);
@@ -325,12 +334,18 @@ abstract class OpenAiCompatibleClient implements AiClient {
     final lines = response.stream
         .transform(utf8.decoder)
         .transform(const LineSplitter())
-        .timeout(streamIdleTimeout, onTimeout: (sink) {
-      sink.addError(AiException(
-          '$serviceName stopped sending its reply for '
-          '${streamIdleTimeout.inSeconds} seconds'));
-      sink.close();
-    });
+        .timeout(
+          streamIdleTimeout,
+          onTimeout: (sink) {
+            sink.addError(
+              AiException(
+                '$serviceName stopped sending its reply for '
+                '${streamIdleTimeout.inSeconds} seconds',
+              ),
+            );
+            sink.close();
+          },
+        );
     await for (final line in lines) {
       if (!line.startsWith('data:')) continue;
       final payload = line.substring(5).trim();
@@ -351,8 +366,8 @@ abstract class OpenAiCompatibleClient implements AiClient {
 
       final choices = event['choices'];
       if (choices is! List || choices.isEmpty) continue;
-      final delta = ((choices.first as Map)['delta'] as Map?)
-              ?.cast<String, Object?>() ??
+      final delta =
+          ((choices.first as Map)['delta'] as Map?)?.cast<String, Object?>() ??
           const {};
 
       final chunk = delta['content'];
@@ -404,8 +419,9 @@ abstract class OpenAiCompatibleClient implements AiClient {
     }
 
     final parsed = AiResponse(
-      stopReason:
-          content.any((b) => b['type'] == 'tool_use') ? 'tool_use' : 'end_turn',
+      stopReason: content.any((b) => b['type'] == 'tool_use')
+          ? 'tool_use'
+          : 'end_turn',
       content: content,
       inputTokens: usage?['prompt_tokens'] as int?,
       outputTokens: usage?['completion_tokens'] as int?,
@@ -429,8 +445,9 @@ abstract class OpenAiCompatibleClient implements AiClient {
     required bool stream,
     bool deliberate = true,
   }) {
-    final wireMessages =
-        normalizeOpenAiMessages(toOpenAiMessages(system, messages));
+    final wireMessages = normalizeOpenAiMessages(
+      toOpenAiMessages(system, messages),
+    );
     validateOpenAiMessageSequence(wireMessages);
     final body = <String, Object?>{
       'model': model,
@@ -440,8 +457,7 @@ abstract class OpenAiCompatibleClient implements AiClient {
       if (tools != null && tools.isNotEmpty) 'tools': toOpenAiTools(tools),
       // llama.cpp hands this to the chat template, which is where a
       // reasoning model's thinking is switched.
-      if (!deliberate)
-        'chat_template_kwargs': const {'enable_thinking': false},
+      if (!deliberate) 'chat_template_kwargs': const {'enable_thinking': false},
     };
     // Routine work (a background digest) asks a reasoning model to think
     // less than the server's default - see [ReasoningEffort].
@@ -474,7 +490,8 @@ abstract class OpenAiCompatibleClient implements AiClient {
             'function': {
               'name': tool['name'],
               'description': tool['description'],
-              'parameters': tool['input_schema'] ??
+              'parameters':
+                  tool['input_schema'] ??
                   const {'type': 'object', 'properties': {}},
             },
           },
@@ -543,32 +560,77 @@ abstract class OpenAiCompatibleClient implements AiClient {
   List<Map<String, Object?>> _userBlocksToOpenAi(List<Map> blocks) {
     final out = <Map<String, Object?>>[];
     final richParts = <Map<String, Object?>>[];
+    // Pictures a tool returned (a screenshot, a chat photo). A `tool`
+    // message carries text only, so the picture follows the tool messages
+    // as a user message with an image part - the form every vision server
+    // reads. Sent inside the tool message instead, its base64 reached the
+    // model as text: hundreds of thousands of tokens, and the request was
+    // refused for being larger than the context.
+    final toolImages = <Map<String, Object?>>[];
     for (final block in blocks) {
       switch (block['type']) {
         case 'tool_result':
+          final content = block['content'];
+          if (content is List) {
+            final text = <String>[];
+            for (final part in content) {
+              if (part is! Map) continue;
+              if (part['type'] == 'image') {
+                final image = _imagePart(part);
+                if (image != null) toolImages.add(image);
+              } else if (part['text'] is String) {
+                text.add(part['text'] as String);
+              }
+            }
+            out.add({
+              'role': 'tool',
+              'tool_call_id': block['tool_use_id'],
+              'content': text.isEmpty
+                  ? '(picture attached below)'
+                  : text.join('\n'),
+            });
+            continue;
+          }
           out.add({
             'role': 'tool',
             'tool_call_id': block['tool_use_id'],
-            'content': _stringifyToolResult(block['content']),
+            'content': _stringifyToolResult(content),
           });
         case 'text':
           richParts.add({'type': 'text', 'text': block['text'] ?? ''});
         case 'image':
-          final source = (block['source'] as Map?) ?? const {};
-          final data = source['data'];
-          final mediaType = source['media_type'] ?? 'image/png';
-          if (data != null) {
-            richParts.add({
-              'type': 'image_url',
-              'image_url': {'url': 'data:$mediaType;base64,$data'},
-            });
-          }
+          final image = _imagePart(block);
+          if (image != null) richParts.add(image);
       }
+    }
+    if (toolImages.isNotEmpty) {
+      richParts.insertAll(0, [
+        {
+          'type': 'text',
+          'text': toolImages.length == 1
+              ? 'The picture returned by the tool call above:'
+              : 'The pictures returned by the tool calls above, in order:',
+        },
+        ...toolImages,
+      ]);
     }
     if (richParts.isNotEmpty) {
       out.add({'role': 'user', 'content': richParts});
     }
     return out;
+  }
+
+  /// An Anthropic-style image block as an OpenAI `image_url` part, or null
+  /// when it carries no data.
+  static Map<String, Object?>? _imagePart(Map block) {
+    final source = (block['source'] as Map?) ?? const {};
+    final data = source['data'];
+    if (data == null) return null;
+    final mediaType = source['media_type'] ?? 'image/png';
+    return {
+      'type': 'image_url',
+      'image_url': {'url': 'data:$mediaType;base64,$data'},
+    };
   }
 
   static String _stringifyToolResult(Object? content) {
@@ -584,8 +646,8 @@ abstract class OpenAiCompatibleClient implements AiClient {
       throw AiException('$serviceName returned no choices');
     }
     final choice = (choices.first as Map).cast<String, Object?>();
-    final message =
-        ((choice['message'] as Map?) ?? const {}).cast<String, Object?>();
+    final message = ((choice['message'] as Map?) ?? const {})
+        .cast<String, Object?>();
 
     final content = <Map<String, Object?>>[];
     // Reasoning models answer on two fields; the deliberation is kept as a
@@ -603,8 +665,8 @@ abstract class OpenAiCompatibleClient implements AiClient {
     final toolCalls = (message['tool_calls'] as List?) ?? const [];
     for (final raw in toolCalls) {
       final call = (raw as Map).cast<String, Object?>();
-      final function =
-          ((call['function'] as Map?) ?? const {}).cast<String, Object?>();
+      final function = ((call['function'] as Map?) ?? const {})
+          .cast<String, Object?>();
       final serverId = call['id'] as String?;
       content.add({
         'type': 'tool_use',
@@ -640,10 +702,12 @@ abstract class OpenAiCompatibleClient implements AiClient {
       outputTokens: usage is Map ? usage['completion_tokens'] as int? : null,
       // Reported by providers that cache prompt prefixes automatically
       // (DeepSeek does; local servers do not).
-      cacheReadTokens:
-          usage is Map ? usage['prompt_cache_hit_tokens'] as int? : null,
-      cacheWriteTokens:
-          usage is Map ? usage['prompt_cache_miss_tokens'] as int? : null,
+      cacheReadTokens: usage is Map
+          ? usage['prompt_cache_hit_tokens'] as int?
+          : null,
+      cacheWriteTokens: usage is Map
+          ? usage['prompt_cache_miss_tokens'] as int?
+          : null,
     );
   }
 

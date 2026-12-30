@@ -660,6 +660,15 @@ abstract class ScreenControl {
 
   /// A PNG of the current screen.
   Future<ScreenshotResult> screenshot();
+
+  /// Turns the screen on and puts away a lock screen with nothing to enter,
+  /// then keeps the screen on for a few minutes (each call renews it). Not
+  /// ok when the phone needs its PIN, pattern or fingerprint.
+  Future<DeviceActionResult> wake();
+
+  /// Lets the screen sleep again after [wake], and locks the phone if
+  /// [wake] is what turned the screen on.
+  Future<void> releaseWake();
 }
 
 /// The whole device, one sub-API per area. Later stages add `apps`,

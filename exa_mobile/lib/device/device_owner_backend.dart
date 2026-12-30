@@ -119,6 +119,15 @@ class _DeviceOwnerScreen implements ScreenControl {
           await _bridge.callMap('screen.openApp', {'package': packageName}));
 
   @override
+  Future<DeviceActionResult> wake() async =>
+      DeviceActionResult.fromMap(await _bridge.callMap('screen.wake'));
+
+  @override
+  Future<void> releaseWake() async {
+    await _bridge.callMap('screen.release');
+  }
+
+  @override
   Future<ScreenshotResult> screenshot() async {
     final m = await _bridge.callMap('screen.screenshot');
     if (m == null || m['ok'] != true) {
