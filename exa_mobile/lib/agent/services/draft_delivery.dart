@@ -120,6 +120,9 @@ class DraftDelivery {
       r"installed|connected|completed|done)\b"
       r"|\bi(?:'ve| have|'ll| will)? set\b|\bis now (?:open|on|off|set)\b");
 
+  /// Whether [text] says that something was done.
+  static bool claimsDone(String text) => _doneWords.hasMatch(text.toLowerCase());
+
   /// Whether [draft] - written by a turn that ran no tool although the
   /// router planned one - may be offered to the draft check rather than
   /// rewritten unseen.

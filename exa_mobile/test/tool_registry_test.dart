@@ -997,6 +997,101 @@ void main() {
     expect((empty.data as Map)['count'], 0);
   });
 
+  test('finishing a task closes its reminder, and "what is on" skips it',
+      () async {
+    final created = await registry.execute('create_task', {
+      'title': 'Call Maria',
+    });
+    final taskId = (created.data as Map)['id'] as String;
+    final old = await registry.execute('create_reminder', {
+      'title': 'Call Maria',
+      'remind_at':
+          DateTime.now().add(const Duration(minutes: 1)).toIso8601String(),
+      'task_id': taskId,
+    });
+    final oldId = (old.data as Map)['id'] as String;
+    await registry.execute('create_reminder', {
+      'title': 'Get batteries',
+      'remind_at':
+          DateTime.now().add(const Duration(hours: 3)).toIso8601String(),
+    });
+
+    await registry.execute('complete_task', {'id': taskId});
+    final reminder = await ReminderRepository(database).getById(oldId);
+    expect(reminder!.status, 'Completed');
+
+    // The model searched the word "reminder": that names the list, so
+    // every open reminder comes back - not the done one, and not only the
+    // ones whose text says "reminder".
+    final found = await registry.execute('search', {
+      'query': 'reminder',
+      'types': ['reminders'],
+    });
+    final titles = [
+      for (final r in (found.data as Map)['results'] as List)
+        (r as Map)['title'],
+    ];
+    expect(titles, ['Get batteries']);
+    expect(
+      ((found.data as Map)['results'] as List).single,
+      containsPair('status', 'Active'),
+    );
+
+    final listed = await registry.execute('list_reminders', {});
+    expect(
+      [for (final r in (listed.data as Map)['reminders'] as List) r['title']],
+      ['Get batteries'],
+    );
+
+    final withDone = await registry.execute('search', {
+      'query': 'maria',
+      'include_done': true,
+    });
+    expect(
+      ((withDone.data as Map)['results'] as List)
+          .map((r) => (r as Map)['status']),
+      everyElement('Completed'),
+    );
+    final openOnly = await registry.execute('search', {'query': 'maria'});
+    expect((openOnly.data as Map)['count'], 0);
+  });
+
+  test('reminders left open on finished tasks are closed once', () async {
+    final taskRepo = TaskRepository(database);
+    final task = await taskRepo.create(title: 'Call Maria');
+    final reminderRepo = ReminderRepository(database);
+    final left = await reminderRepo.create(
+      title: 'Call Maria',
+      remindAt: DateTime(2026, 11, 6, 11),
+      taskId: task.id,
+    );
+    final open = await reminderRepo.create(
+      title: 'Get batteries',
+      remindAt: DateTime.now().add(const Duration(hours: 3)),
+    );
+    // As an older build finished it: the task only, straight in the table.
+    await database.db.update('tasks', {'status': 'Completed'},
+        where: 'id = ?', whereArgs: [task.id]);
+
+    final closed = await taskRepo.closeRemindersOfFinishedTasks();
+    expect(closed.map((r) => r.id), [left.id]);
+    expect((await reminderRepo.getById(left.id))!.status, 'Completed');
+    expect((await reminderRepo.getById(open.id))!.status, 'Active');
+    expect(await taskRepo.closeRemindersOfFinishedTasks(), isEmpty);
+  });
+
+  test('a one-time reminder that went off is marked so', () async {
+    await ReminderRepository(database).create(
+      title: 'Send PLC message',
+      remindAt: DateTime.now().subtract(const Duration(days: 40)),
+    );
+    final listed = await registry.execute('list_reminders', {});
+    expect(
+      ((listed.data as Map)['reminders'] as List).single,
+      containsPair('already_went_off', true),
+    );
+  });
+
   test('update_schedule_event moves an event', () async {
     final start = DateTime.now().add(const Duration(days: 1));
     final created = await registry.execute('create_schedule_event', {

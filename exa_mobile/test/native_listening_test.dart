@@ -146,4 +146,43 @@ void main() {
       expect(NativeListening.isWakeOnly(turn), isFalse, reason: turn);
     }
   });
+
+  test('a settled sentence is not heard again, only what is added', () async {
+    final heard = <(String, bool)>[];
+    void on(String w, bool f) => heard.add((w, f));
+    await port.start(on);
+    events.add(word("What's on my calendar"));
+    port.settle();
+    await port.stop();
+    heard.clear();
+    // The recogniser's own final, respelled: nothing new.
+    events.add(word("What's on my calendar?", end: true));
+    await port.start(on);
+    expect(heard, isEmpty);
+    events.add(word('Actually Friday', segment: 1, end: true));
+    expect(heard, [('Actually Friday', true)]);
+  });
+
+  test('words added to a settled sentence arrive alone', () async {
+    final heard = <(String, bool)>[];
+    void on(String w, bool f) => heard.add((w, f));
+    await port.start(on);
+    events.add(word("What's on my calendar"));
+    port.settle();
+    await port.stop();
+    heard.clear();
+    events.add(word("What's on my calendar tomorrow"));
+    await port.start(on);
+    events.add(word("What's on my calendar, tomorrow morning.", end: true));
+    expect(heard, [('tomorrow', false), ('tomorrow morning.', true)]);
+  });
+
+  test('settling after a final does not touch the next sentence', () async {
+    final heard = <String>[];
+    await port.start((w, _) => heard.add(w));
+    events.add(word('Show my tasks', end: true));
+    port.settle();
+    events.add(word('Show my tasks', segment: 1, end: true));
+    expect(heard, ['Show my tasks', 'Show my tasks']);
+  });
 }

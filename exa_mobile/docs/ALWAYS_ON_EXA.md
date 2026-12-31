@@ -108,6 +108,15 @@ it lost the first word after some mid-sentence pauses. Finals usually have no
 closing full stop. Logcat (`ExaAudio`) records load and per-sentence times,
 never words.
 
+[TurnEnd](../lib/services/voice/turn_end.dart) shortens or lengthens that wait
+from the words. A whole question or lookup ("what's on my calendar tomorrow")
+ends the turn 750 ms after the last new word, without waiting for the final.
+One that stops where a sentence cannot ("remind me to") gets 2.5 s, whoever is
+speaking. Anything that sends, writes or changes something, ends in a number,
+or is not clearly complete keeps the normal wait. So do approvals,
+announcements and speech carried on from an interruption. The late final is
+not heard twice; words added to it reach Exa as an addition to the request.
+
 - [VoiceTurn](../lib/services/voice/voice_servers.dart) handles exact greetings,
   thanks and microphone checks locally. Phonon still speaks those replies.
   The session primes Qwen with a synthetic prompt while the microphone starts.
@@ -130,6 +139,16 @@ never words.
   line is filtered out of what it hears. An answer waits up to 2.5 s for a
   line to end. Settings > Voice & recording > Say what it is doing turns the
   voice off and keeps the line on screen.
+- [EarlySentence](../lib/agent/services/early_sentence.dart): the first
+  sentence of a reply is spoken while the rest is still being written. The
+  orchestrator allows it only on a turn that has looked things up or needed no
+  tools, when the draft so far passes the checks a finished draft does. A
+  sentence that claims something was done, promises something or announces a
+  lookup is never said early. Neither is one from a turn that changed
+  anything, had a failure, or whose list is written in code. The rest follows
+  without repeating it. If the finished reply turns out different, Exa says
+  "Let me put that better" and reads it whole. Approvals wait for the sentence
+  to end. It needs the bundled recogniser.
 - [Phonon](../lib/services/voice/phonon_playback.dart) receives spoken text,
   including potentially private results. Exa plays English 24 kHz PCM as
   it arrives. The session warms both HTTPS connections in parallel and

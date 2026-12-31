@@ -42,7 +42,9 @@ import '../prompts/system_prompt.dart';
 import '../security/capability_policy.dart';
 import '../security/write_scope.dart';
 import '../services/context_budget.dart';
+import '../services/date_consistency.dart';
 import '../services/draft_delivery.dart';
+import '../services/early_sentence.dart';
 import '../services/contract_action_resolver.dart';
 import '../services/execution_record_builder.dart';
 import '../services/deterministic_renderer.dart';
@@ -334,6 +336,12 @@ class AgentOrchestrator {
   /// values rather than recollections. Standing knowledge (semantic,
   /// procedural and commitment memories) still applies.
   ///
+  /// [onFirstSentence] is called at most once, with the opening sentence of
+  /// the reply while the rest is still being written, for a caller that
+  /// speaks. Only on a turn that has done nothing but look things up, and
+  /// whose draft passes the checks it would be sent under. The reply almost
+  /// always begins with it, but may not: see [EarlySentence.remainder].
+  ///
   /// Every turn holds an [AgentActivityRepository] claim while it runs, so
   /// the thinking pass in another isolate knows not to compete with it for
   /// the model (see `BrainIdleCheck`).
@@ -344,6 +352,7 @@ class AgentOrchestrator {
     List<Attachment> attachments = const [],
     ConfirmToolCall? onConfirm,
     void Function(String delta)? onDelta,
+    void Function(String sentence)? onFirstSentence,
     bool persistUserMessage = true,
     bool suppressQuietChatMessage = false,
     bool alwaysReport = false,
@@ -376,6 +385,7 @@ class AgentOrchestrator {
         attachments: attachments,
         onConfirm: onConfirm,
         onDelta: onDelta,
+        onFirstSentence: onFirstSentence,
         persistUserMessage: persistUserMessage,
         suppressQuietChatMessage: suppressQuietChatMessage,
         alwaysReport: alwaysReport,
@@ -458,6 +468,7 @@ class AgentOrchestrator {
     List<Attachment> attachments = const [],
     ConfirmToolCall? onConfirm,
     void Function(String delta)? onDelta,
+    void Function(String sentence)? onFirstSentence,
     bool persistUserMessage = true,
     bool suppressQuietChatMessage = false,
     bool alwaysReport = false,
@@ -1459,6 +1470,111 @@ class AgentOrchestrator {
     // build their own requests and are deliberately not counted here.
     var cacheReadTokens = 0;
     var cacheWriteTokens = 0;
+    // Whether the reply being written may be heard before it is finished.
+    // Every way a draft can be set aside below is asked about here first;
+    // when in doubt the answer is no, and the reply is spoken whole.
+    bool mayBeHeardEarly(String written, String sentence) {
+      if (isUnattended ||
+          isIsolated ||
+          blockedOnAmbiguity ||
+          pathDecision.isEscalated ||
+          turnHints.careful ||
+          behaviorPlan.validators.any(
+            (rule) => const {
+              'require_json',
+              'require_heading',
+            }.contains(rule.kind),
+          )) {
+        return false;
+      }
+      if (!DraftDelivery.isProse(written) || !EarlySentence.isSafe(sentence)) {
+        return false;
+      }
+      final work = [
+        for (final record in records)
+          if (!record.isControlPlane) record,
+      ];
+      if (work.isEmpty) {
+        // Planned work with nothing done yet: the reply would be a guess.
+        if (contract.actions.any((action) => action.required)) return false;
+        final lower = sentence.toLowerCase();
+        return !registry.all.any(
+              (tool) =>
+                  tool.name.contains('_') &&
+                  lower.contains(tool.name.toLowerCase()),
+            ) &&
+            DateConsistency.unsupportedDates(
+              message: sentence,
+              evidence: '$userText\n$turnContext',
+            ).isEmpty;
+      }
+      if (work.any(
+        (record) =>
+            record.status != ToolExecutionStatus.success ||
+            CapabilityGate.capabilityOf(record.toolName) != ToolCapability.read,
+      )) {
+        return false;
+      }
+      final soFar = contract.copyWith(
+        actions: _actionResolver.resolve(
+          actions: contract.actions,
+          records: records,
+          knownToolNames: {for (final tool in registry.all) tool.name},
+        ),
+      );
+      final report = _reportBuilder.build(
+        originalRequest: userText,
+        records: records,
+        entitiesTouched: const [],
+      );
+      // A listing written in code would replace the draft.
+      if (_renderer.render(
+            contract: soFar,
+            report: report,
+            records: records,
+          ) !=
+          null) {
+        return false;
+      }
+      return _draftDelivery.reasonToRewrite(
+            draft: written,
+            request: userText,
+            contract: soFar,
+            report: report,
+            records: records,
+            toolNames: [for (final tool in registry.all) tool.name],
+            turnContext: turnContext,
+          ) ==
+          null;
+    }
+
+    var firstSentenceSettled = onFirstSentence == null;
+    // Watches one model step's text for a sentence that may be said now.
+    void Function(String delta) sentenceWatcher() {
+      final written = StringBuffer();
+      return (delta) {
+        onDelta?.call(delta);
+        if (firstSentenceSettled) return;
+        written.write(delta);
+        final soFar = written.toString();
+        final sentence = EarlySentence.of(soFar);
+        // Too little to judge yet, as a whole draft would be.
+        if (sentence == null ||
+            soFar.trim().length < DraftDelivery.minimumLength) {
+          return;
+        }
+        // Judged once: a sentence refused now is not said later.
+        firstSentenceSettled = true;
+        try {
+          if (mayBeHeardEarly(soFar, sentence)) {
+            onFirstSentence!(ResponseGateway.plainText(sentence));
+          }
+        } catch (_) {
+          // Speaking early is a courtesy; the reply itself must go on.
+        }
+      };
+    }
+
     Future<AiResponse> callModel() {
       final tools = currentTools();
       // The only place that can guarantee the whole request fits: the
@@ -1511,7 +1627,7 @@ class AgentOrchestrator {
           : messages;
       final request = ModelCalls.run(
         step,
-        () => onDelta == null
+        () => onDelta == null && firstSentenceSettled
             ? activeClient.createMessage(
                 apiKey: effectiveKey,
                 model: model,
@@ -1525,7 +1641,7 @@ class AgentOrchestrator {
                 system: stepSystem,
                 messages: stepMessages,
                 tools: stepTools,
-                onText: onDelta,
+                onText: sentenceWatcher(),
               ),
       );
       // The provider's own count is the only ground truth about its

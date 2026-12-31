@@ -69,6 +69,12 @@ class BargeInPlayback {
         (firstWords == null || firstWords.difference(ended) > _tail)) {
       return heard;
     }
+    // A word or two of it, heard on its own: "The". A question gets its
+    // answer quickly, so short words that answer it are kept.
+    if (isEcho(heard, reply) &&
+        !(reply.trimRight().endsWith('?') && _words(heard).split(' ').length <= 3)) {
+      return null;
+    }
     return withoutReply(heard, reply);
   }
 

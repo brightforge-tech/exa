@@ -83,6 +83,7 @@ class _Registry implements ToolRegistry {
 }
 
 typedef _Turn = Future<String> Function(String text, ConfirmToolCall? confirm);
+typedef _Early = void Function(String sentence);
 
 class _Exa implements AgentOrchestrator {
   _Exa(AppDatabase database, this.turn)
@@ -90,6 +91,9 @@ class _Exa implements AgentOrchestrator {
         settings = SettingsRepository(database);
   final _Turn turn;
   final asked = <String>[];
+
+  /// The session's ear for the first sentence, as of the latest turn.
+  late _Early early;
   @override
   final ToolRegistry registry;
   @override
@@ -102,6 +106,7 @@ class _Exa implements AgentOrchestrator {
     if (invocation.memberName != #run) return super.noSuchMethod(invocation);
     final text = invocation.positionalArguments.first as String;
     asked.add(text);
+    early = invocation.namedArguments[#onFirstSentence] as _Early;
     return turn(text, invocation.namedArguments[#onConfirm] as ConfirmToolCall?)
         .then((reply) => AgentTurnResult(assistantText: reply));
   }
@@ -236,5 +241,163 @@ void main() {
     expect(session.working, 'Checking your tasks.');
     await until(() => speech.said.isNotEmpty, 'the answer');
     expect(speech.said, ['Nothing due.']);
+  });
+
+  test('a progress line echoing over the early sentence is not a turn',
+      () async {
+    late _Exa exa;
+    exa = await start((_, _) async {
+      ToolStart.notify('list_schedule');
+      await wait(2300);
+      exa.early('Here is your day.');
+      await wait(1500);
+      return 'Here is your day. Lunch with Flo at noon.';
+    });
+    phone.say('What do we have on today');
+    await until(() => speech.said.length == 2, 'the early sentence');
+    expect(speech.said, ['Checking your schedule.', 'Here is your day.']);
+    phone.say('checking your', isFinal: false);
+    await wait(200);
+    phone.say('checking your schedule');
+    await until(() => speech.said.length == 3, 'the rest');
+    await until(() => session.phase == VoicePhase.listening, 'next turn');
+    await wait(1600);
+    expect(exa.asked, ['What do we have on today']);
+    expect(speech.said.last, 'Lunch with Flo at noon.');
+  });
+
+  test('"No goodbye" ends it, and a lone "The" is never sent', () async {
+    final exa = await start((_, _) async => 'Sure.');
+    phone.say('The');
+    await wait(3000);
+    expect(exa.asked, isEmpty);
+    phone.say('No goodbye');
+    await until(() => session.phase == VoicePhase.ended ||
+        speech.said.contains('Okay. Talk soon.'), 'goodbye');
+    expect(exa.asked, isEmpty);
+  });
+
+  group('the first sentence, said while the rest is written', () {
+    const first = 'Mars has two small moons.';
+    const rest = 'They are called Phobos and Deimos.';
+
+    test('is not repeated, and its echo is not a turn', () async {
+      late _Exa exa;
+      exa = await start((_, _) async {
+        await wait(100);
+        exa.early(first);
+        await wait(1500);
+        return '$first $rest';
+      });
+      phone.say('Tell me about the moons of Mars');
+      await until(() => speech.said.isNotEmpty, 'the opening');
+      expect(speech.said, [first]);
+      await wait(900);
+      phone.say('mars has two small moons');
+      await until(() => speech.said.length > 1, 'the rest');
+      await until(() => session.phase == VoicePhase.listening, 'next turn');
+      expect(speech.said, [first, rest]);
+      expect(exa.asked, hasLength(1));
+    });
+
+    test('is followed by nothing when it was the whole reply', () async {
+      late _Exa exa;
+      exa = await start((_, _) async {
+        exa.early(first);
+        return first;
+      });
+      phone.say('Tell me about the moons of Mars');
+      await until(() => speech.said.isNotEmpty, 'the opening');
+      await until(() => session.phase == VoicePhase.listening, 'next turn');
+      expect(speech.said, [first]);
+    });
+
+    test('gives way to the whole reply when that came out different',
+        () async {
+      late _Exa exa;
+      exa = await start((_, _) async {
+        exa.early(first);
+        await wait(300);
+        return 'Mars has a pair of moons.';
+      });
+      phone.say('Tell me about the moons of Mars');
+      await until(() => speech.said.length == 2, 'the reply');
+      expect(speech.said.last,
+          'Let me put that better. Mars has a pair of moons.');
+    });
+
+    test('can be talked over, and the rest is dropped', () async {
+      late _Exa exa;
+      var turns = 0;
+      exa = await start((_, _) async {
+        if (++turns > 1) return 'Jupiter has many.';
+        exa.early(first);
+        await wait(1200);
+        return '$first $rest';
+      });
+      phone.say('Tell me about the moons of Mars');
+      await until(() => speech.said.isNotEmpty, 'the opening');
+      await wait(100);
+      phone.say('what about Jupiter instead');
+      await until(() => speech.said.contains('Jupiter has many.'), 'answer');
+      expect(speech.said, isNot(contains(rest)));
+      expect(exa.asked.last, contains('Jupiter instead'));
+    });
+
+    test('ends before an approval is asked for, which still counts', () async {
+      late _Exa exa;
+      exa = await start((_, confirm) async {
+        exa.early(first);
+        final yes = await confirm!('send_email', const {});
+        return yes ? 'Sent.' : 'Not sent.';
+      });
+      phone.say('Tell me about Mars and email it to Flo');
+      await until(() => speech.said.length == 2, 'the question');
+      expect(speech.said, [first, 'Should I send an email? Say yes or no.']);
+      await until(() => session.phase == VoicePhase.listening, 'listening');
+      phone.say('no');
+      await until(() => speech.said.length == 3, 'the answer');
+      expect(speech.said.last, endsWith('Not sent.'));
+    });
+
+    test('is left out while the user is talking', () async {
+      late _Exa exa;
+      exa = await start((_, _) async {
+        await wait(600);
+        exa.early(first);
+        await wait(3000);
+        return '$first $rest';
+      });
+      phone.say('Tell me about the moons of Mars');
+      await until(() => exa.asked.isNotEmpty, 'the turn');
+      await wait(200);
+      phone.say('and also the', isFinal: false);
+      await wait(900);
+      expect(speech.said, isEmpty);
+    });
+  });
+
+  test('a whole question is answered without waiting for the final',
+      () async {
+    final exa = await start((_, _) async {
+      await wait(1500);
+      return 'Flo wrote at noon.';
+    });
+    phone.say('Did anyone message me today', isFinal: false);
+    await until(() => exa.asked.isNotEmpty, 'the turn');
+    // The recogniser's own final lands while Exa is working.
+    phone.say('Did anyone message me today?');
+    await until(() => speech.said.contains('Flo wrote at noon.'), 'answer');
+    expect(exa.asked, ['Did anyone message me today']);
+  });
+
+  test('"remind me to" waits, with no speech profile', () async {
+    final exa = await start((_, _) async => 'Okay then.');
+    phone.say('Remind me to');
+    await wait(1200);
+    expect(exa.asked, isEmpty);
+    phone.say('call Flo tomorrow');
+    await until(() => exa.asked.isNotEmpty, 'the turn');
+    expect(exa.asked, ['Remind me to call Flo tomorrow']);
   });
 }

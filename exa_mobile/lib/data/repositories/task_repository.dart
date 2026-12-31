@@ -1,12 +1,18 @@
 import 'package:uuid/uuid.dart';
 
 import '../database/app_database.dart';
+import '../models/reminder.dart';
 import '../models/task_item.dart';
 
 class TaskRepository {
-  TaskRepository(this._database);
+  TaskRepository(this._database, {this.onRemindersClosed});
 
   final AppDatabase _database;
+
+  /// Told which reminders were closed because their task was finished, so
+  /// their pending alarms can be cleared. Every screen and tool finishes a
+  /// task through [update], so this is the one place that sees it.
+  final Future<void> Function(List<Reminder> closed)? onRemindersClosed;
   static const _uuid = Uuid();
 
   Future<TaskItem> create({
@@ -131,6 +137,13 @@ class TaskRepository {
     await _database.db
         .update('tasks', updated.toRow(), where: 'id = ?', whereArgs: [id]);
 
+    // A finished task's reminders are finished too. Left active, a
+    // reminder for a call already made is read back as still to do.
+    if ((status == 'Completed' || status == 'Canceled') &&
+        existing.status != status) {
+      await _closeReminders(id);
+    }
+
     // Recurring task completed: spawn the next occurrence.
     if (status == 'Completed' &&
         existing.status != 'Completed' &&
@@ -166,6 +179,45 @@ class TaskRepository {
   }
 
   Future<TaskItem?> complete(String id) => update(id, status: 'Completed');
+
+  /// Closes the active reminders of tasks that are already finished. Tasks
+  /// finished before [update] closed their reminders left them behind;
+  /// returns the ones closed so their alarms can be cleared. Safe to run on
+  /// every start: once caught up it finds nothing.
+  Future<List<Reminder>> closeRemindersOfFinishedTasks() async {
+    const finished = "status = 'Active' AND task_id IN (SELECT id FROM tasks "
+        "WHERE status IN ('Completed', 'Canceled'))";
+    final rows = await _database.db.query('reminders', where: finished);
+    if (rows.isEmpty) return const [];
+    await _database.db.update(
+      'reminders',
+      {'status': 'Completed', 'updated_at': DateTime.now().toIso8601String()},
+      where: finished,
+    );
+    return rows.map(Reminder.fromRow).toList();
+  }
+
+  Future<void> _closeReminders(String taskId) async {
+    final rows = await _database.db.query(
+      'reminders',
+      where: "task_id = ? AND status = 'Active'",
+      whereArgs: [taskId],
+    );
+    if (rows.isEmpty) return;
+    await _database.db.update(
+      'reminders',
+      {'status': 'Completed', 'updated_at': DateTime.now().toIso8601String()},
+      where: "task_id = ? AND status = 'Active'",
+      whereArgs: [taskId],
+    );
+    final closed = rows.map(Reminder.fromRow).toList();
+    try {
+      await onRemindersClosed?.call(closed);
+    } catch (_) {
+      // Clearing an alarm is best effort: the reminder is closed either way,
+      // and a closed reminder is not rescheduled on the next start.
+    }
+  }
 
   Future<bool> delete(String id) async {
     final count = await _database.db

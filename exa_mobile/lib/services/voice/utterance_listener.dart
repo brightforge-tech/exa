@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:exa_voice/exa_voice.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
+import 'turn_end.dart';
+
 /// The recogniser calls, behind a seam so the timing rules can be tested
 /// without a microphone.
 abstract class RecognizerPort {
@@ -20,6 +22,13 @@ abstract class RecognizerPort {
 /// ports with nothing to release do not have to implement it.
 abstract class RecognizerCleanup {
   Future<void> finish();
+}
+
+/// Optional, for ports whose engine may still be busy with a sentence when
+/// the turn ends on it. [settle] says that the words delivered so far have
+/// been used: only what is added to them is news.
+abstract class RecognizerSettle {
+  void settle();
 }
 
 class SpeechToTextPort implements RecognizerPort, RecognizerCleanup {
@@ -117,6 +126,9 @@ class UtteranceListener {
   /// null when they said nothing. [onWords] sees the text as it grows.
   /// [initial] is what they already said - the words that interrupted Exa -
   /// and the turn carries on from it if they keep talking.
+  ///
+  /// [soundsComplete] may end the turn before the engine calls the sentence
+  /// final: [quickSilence] after the last change, when it says yes.
   Future<String?> listen({
     String? initial,
     void Function(String text)? onWords,
@@ -125,6 +137,8 @@ class UtteranceListener {
     bool Function(String text)? needsMoreTime,
     Duration? finalSilence,
     Duration? noSpeechFor,
+    bool Function(String text)? soundsComplete,
+    Duration quickSilence = TurnEnd.quickPause,
   }) async {
     _cancelled = false;
     final done = Completer<String?>();
@@ -145,6 +159,9 @@ class UtteranceListener {
       poll?.cancel();
       ceiling?.cancel();
       final heard = text().trim();
+      if (current.isNotEmpty && _recognizer is RecognizerSettle) {
+        (_recognizer as RecognizerSettle).settle();
+      }
       done.complete(heard.isEmpty ? null : heard);
     }
 
@@ -160,6 +177,8 @@ class UtteranceListener {
         delay = fastFinal?.call(words) == true
             ? const Duration(milliseconds: 200)
             : finalSilence ?? endSilence;
+      } else if (!isFinal && soundsComplete?.call(words) == true) {
+        delay = quickSilence;
       }
       quiet = Timer(delay, finish);
     }

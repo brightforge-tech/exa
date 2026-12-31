@@ -10,6 +10,7 @@ import '../../data/models/agent_datetime_label.dart';
 import '../../data/models/day_plan_entry.dart';
 import '../../data/models/inbound_media.dart';
 import '../../data/models/scheduled_job.dart';
+import '../../data/models/reminder.dart';
 import '../../data/models/task_item.dart';
 import '../../data/repositories/api_connection_repository.dart';
 import '../../data/repositories/api_watch_repository.dart';
@@ -1184,7 +1185,10 @@ class ToolRegistry {
           'for a text query (case-insensitive substring). Use it to find '
           "something when you don't know which screen it's on, or to "
           'gather everything related to a topic. Returns grouped matches '
-          'with ids and the screen to open for each.',
+          'with ids and the screen to open for each. Finished and '
+          'canceled tasks and reminders are left out unless include_done '
+          'is true. To see what is on today, use list_day_plan, '
+          'list_tasks, list_reminders and list_schedule instead.',
       permission: 'search.read',
       inputSchema: {
         'type': 'object',
@@ -1212,6 +1216,11 @@ class ToolRegistry {
             'type': 'integer',
             'description': 'Max results per source (default 10)',
           },
+          'include_done': {
+            'type': 'boolean',
+            'description':
+                'Also return completed and canceled tasks and reminders',
+          },
         },
         'required': ['query'],
       },
@@ -1221,12 +1230,22 @@ class ToolRegistry {
           return const ToolResult.fail('query must not be empty');
         }
         final q = query.toLowerCase();
-        final wanted = (input['types'] as List?)?.cast<String>().toSet();
+        var wanted = (input['types'] as List?)?.cast<String>().toSet();
         bool want(String type) => wanted == null || wanted.contains(type);
         final perType = (input['limit'] as int?) ?? 10;
 
+        final includeDone = input['include_done'] == true;
+        // A bare kind ("reminders", "task") names a list, not words to
+        // find: read as text it returns only the items that happen to say
+        // "reminder" and misses the rest.
+        final kind = _searchKinds[q];
+        if (kind != null && wanted == null) {
+          wanted = {kind};
+        }
         bool matches(List<String?> fields) =>
+            kind != null ||
             fields.any((f) => f != null && f.toLowerCase().contains(q));
+        final now = DateTime.now();
 
         final results = <Map<String, Object?>>[];
         void add(
@@ -1234,28 +1253,43 @@ class ToolRegistry {
           String id,
           String title,
           String? snippet,
-          String open,
-        ) {
+          String open, {
+          Map<String, Object?> extra = const {},
+        }) {
           results.add({
             'type': type,
             'id': id,
             'title': title,
             if (snippet != null && snippet.isNotEmpty) 'snippet': snippet,
+            ...extra,
             'open': open,
           });
         }
 
         if (want('tasks')) {
           for (final t
-              in (await tasks.list())
+              in (await tasks.list(openOnly: !includeDone))
                   .where((t) => matches([t.title, t.description]))
                   .take(perType)) {
-            add('task', t.id, t.title, t.description, '/tasks');
+            add(
+              'task',
+              t.id,
+              t.title,
+              t.description,
+              '/tasks',
+              extra: {
+                'status': t.status,
+                if (t.dueAt != null) 'due_at': t.dueAt!.toIso8601String(),
+              },
+            );
           }
         }
         if (want('reminders')) {
+          final all = includeDone
+              ? await reminders.listAll()
+              : await reminders.listByStatus('Active');
           for (final r
-              in (await reminders.listAll())
+              in all
                   .where((r) => matches([r.title, r.description]))
                   .take(perType)) {
             add(
@@ -1264,11 +1298,14 @@ class ToolRegistry {
               r.title,
               r.remindAt.toIso8601String(),
               '/reminders',
+              extra: {
+                'status': r.status,
+                if (_wentOff(r, now)) 'already_went_off': true,
+              },
             );
           }
         }
         if (want('events')) {
-          final now = DateTime.now();
           final all = await schedule.listBetween(
             now.subtract(const Duration(days: 365)),
             now.add(const Duration(days: 365)),
@@ -1411,6 +1448,27 @@ class ToolRegistry {
       },
     ),
   ];
+
+  /// Single words that name a kind of item rather than text to look for.
+  static const _searchKinds = {
+    'reminder': 'reminders',
+    'reminders': 'reminders',
+    'task': 'tasks',
+    'tasks': 'tasks',
+    'todo': 'tasks',
+    'todos': 'tasks',
+    'to-do': 'tasks',
+    'to-dos': 'tasks',
+    'event': 'events',
+    'events': 'events',
+    'appointment': 'events',
+    'appointments': 'events',
+  };
+
+  /// A one-time reminder whose time has passed has done its job, whatever
+  /// its status says: nobody taps Done on most of them.
+  static bool _wentOff(Reminder r, DateTime now) =>
+      r.recurrenceRule == null && r.remindAt.isBefore(now);
 
   // ----------------------------------------------------- files / uploads --
 
@@ -5027,7 +5085,10 @@ class ToolRegistry {
     ),
     AgentTool(
       name: 'list_reminders',
-      description: 'Lists reminders, optionally filtered by status.',
+      description:
+          'Lists reminders, optionally filtered by status. With no '
+          'status it lists the active ones only; one-time reminders that '
+          'already went off are marked already_went_off.',
       permission: 'reminders.read',
       inputSchema: {
         'type': 'object',
@@ -5040,13 +5101,15 @@ class ToolRegistry {
         'required': <String>[],
       },
       execute: (input) async {
-        final status = input['status'] as String?;
-        final items = status == null
-            ? await reminders.listAll()
-            : await reminders.listByStatus(status);
+        final status = input['status'] as String? ?? 'Active';
+        final items = await reminders.listByStatus(status);
+        final now = DateTime.now();
         return ToolResult.ok({
           'count': items.length,
-          'reminders': items.map((r) => r.toAgentJson()).toList(),
+          'reminders': [
+            for (final r in items)
+              {...r.toAgentJson(), if (_wentOff(r, now)) 'already_went_off': true},
+          ],
         });
       },
     ),

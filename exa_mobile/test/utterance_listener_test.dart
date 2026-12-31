@@ -34,6 +34,12 @@ class FakeRecognizer implements RecognizerPort, RecognizerCleanup {
   }
 }
 
+class SettlingRecognizer extends FakeRecognizer implements RecognizerSettle {
+  int settled = 0;
+  @override
+  void settle() => settled++;
+}
+
 UtteranceListener listener(FakeRecognizer r) => UtteranceListener(
   r,
   endSilence: const Duration(milliseconds: 400),
@@ -109,5 +115,37 @@ void main() {
     r.pause('done');
     expect(await heard, 'done');
     expect(r.finishes, 1);
+  });
+
+  test('a sentence that sounds complete ends before it is final', () async {
+    final r = SettlingRecognizer();
+    final watch = Stopwatch()..start();
+    final heard = listener(r).listen(
+      soundsComplete: (t) => t.endsWith('tomorrow'),
+      quickSilence: const Duration(milliseconds: 100),
+    );
+    await wait(30);
+    r.hear('what is on');
+    await wait(150);
+    r.hear('what is on tomorrow');
+    expect(await heard, 'what is on tomorrow');
+    expect(watch.elapsedMilliseconds, lessThan(450));
+    expect(r.settled, 1);
+  });
+
+  test('more words cancel an early ending', () async {
+    final r = SettlingRecognizer();
+    final heard = listener(r).listen(
+      soundsComplete: (t) => t.endsWith('tomorrow'),
+      quickSilence: const Duration(milliseconds: 150),
+    );
+    await wait(30);
+    r.hear('what is on tomorrow');
+    await wait(60);
+    r.hear('what is on tomorrow at the office');
+    await wait(200);
+    r.pause('what is on tomorrow at the office');
+    expect(await heard, 'what is on tomorrow at the office');
+    expect(r.settled, 0, reason: 'a final leaves nothing on its way');
   });
 }

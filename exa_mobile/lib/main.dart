@@ -123,6 +123,12 @@ Future<void> main() async {
     // Reminders must survive app restarts: re-register every active
     // notification with the OS on launch.
     final reminderRepository = ReminderRepository(database);
+    // A finished task's reminders are done too; older builds left them
+    // active, and Exa read them back as still to do.
+    for (final closed
+        in await TaskRepository(database).closeRemindersOfFinishedTasks()) {
+      await notificationService.cancelReminder(closed);
+    }
     final active = await reminderRepository.listByStatus('Active');
     await notificationService.rescheduleAll(active);
     // Event alerts likewise don't survive restarts - re-register upcoming

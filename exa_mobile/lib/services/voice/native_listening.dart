@@ -12,7 +12,7 @@ import 'utterance_listener.dart';
 /// lost: words that arrive while no one is listening are kept and handed to
 /// the next [start]. The exception is [discard], for speech that overlapped
 /// something that must not be answered early, such as an approval prompt.
-class NativeListening implements RecognizerPort {
+class NativeListening implements RecognizerPort, RecognizerSettle {
   NativeListening(
     this.session,
     Stream<AsrEvent> events, {
@@ -100,6 +100,11 @@ class NativeListening implements RecognizerPort {
   int _segment = -1;
   bool _segmentOpen = false;
   int? _dropped;
+
+  /// The words last delivered from the open sentence, and those of a
+  /// sentence whose turn has already been taken (see [settle]).
+  String _latest = '';
+  ({int segment, List<String> words})? _settled;
   bool _closed = false;
 
   final _failure = Completer<void>();
@@ -121,12 +126,44 @@ class NativeListening implements RecognizerPort {
     final text = removeWake ? stripWake(event.text) : event.text.trim();
     _segmentOpen = !event.isFinal && text.isNotEmpty;
     if (text.isEmpty) return;
+    _latest = text;
+    final settled = _settled;
+    final news = settled != null && settled.segment == event.segment
+        ? _added(settled.words, text)
+        : text;
+    if (news.isEmpty) return;
     final handler = _handler;
     if (handler != null) {
-      handler(text, event.isFinal);
+      handler(news, event.isFinal);
     } else {
-      _backlog.add((text, event.isFinal));
+      _backlog.add((news, event.isFinal));
     }
+  }
+
+  /// The open sentence has been taken as a turn before it was final. Its
+  /// final text is on its way and is not said twice; anything the user adds
+  /// to it is passed on alone.
+  @override
+  void settle() {
+    if (!_segmentOpen) return;
+    _settled = (segment: _segment, words: _split(_latest));
+  }
+
+  static List<String> _split(String text) => text.trim().split(RegExp(r'\s+'));
+
+  static String _bare(String word) =>
+      word.toLowerCase().replaceAll(RegExp(r"[^\p{L}\p{N}]", unicode: true), '');
+
+  /// What [text] adds to the words already [used]. A final that only spells
+  /// them differently adds nothing.
+  static String _added(List<String> used, String text) {
+    final words = _split(text);
+    if (words.length <= used.length) return '';
+    var same = 0;
+    while (same < used.length && _bare(words[same]) == _bare(used[same])) {
+      same++;
+    }
+    return words.skip(same).join(' ');
   }
 
   @override
@@ -164,7 +201,7 @@ class NativeListening implements RecognizerPort {
 
   static final _wakePrefix = RegExp(
     r"^\s*(?:(?:hey|hi|hay|ok(?:ay)?)[\s,]+(?:exa|exo|exe|eksa|ekza|exah|"
-    r"axa|extra|ecsa)|exa|axa)\b[\s,.!?]*",
+    r"axa|extra|ecsa|excel|exel)|exa|axa)\b[\s,.!?]*",
     caseSensitive: false,
   );
 

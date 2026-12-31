@@ -102,7 +102,15 @@ final tabVisitTickProvider = StateProvider.family<int, int>(
 );
 
 final taskRepositoryProvider = Provider(
-  (ref) => TaskRepository(ref.watch(appDatabaseProvider)),
+  (ref) => TaskRepository(
+    ref.watch(appDatabaseProvider),
+    onRemindersClosed: (closed) async {
+      final notifications = ref.read(notificationServiceProvider);
+      for (final reminder in closed) {
+        await notifications.cancelReminder(reminder);
+      }
+    },
+  ),
 );
 final reminderRepositoryProvider = Provider(
   (ref) => ReminderRepository(ref.watch(appDatabaseProvider)),

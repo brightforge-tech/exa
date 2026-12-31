@@ -228,7 +228,7 @@ class SpokenProgress {
 /// once. Without this, "Checking your schedule" coming back through the
 /// speaker would be taken for one. Echo cancellation removes most of it;
 /// this handles what is left, and mishearings of it.
-class ProgressEchoFilter implements RecognizerPort {
+class ProgressEchoFilter implements RecognizerPort, RecognizerSettle {
   ProgressEchoFilter(
     this._inner, {
     required this._audible,
@@ -260,6 +260,12 @@ class ProgressEchoFilter implements RecognizerPort {
 
   @override
   Future<void> stop() => _inner.stop();
+
+  @override
+  void settle() {
+    final inner = _inner;
+    if (inner is RecognizerSettle) (inner as RecognizerSettle).settle();
+  }
 
   /// What the user said in [heard] while Exa said [line], or null when it
   /// was only Exa. A short command counts by itself; anything else needs

@@ -8,6 +8,7 @@ import '../../agent/orchestrator/agent_orchestrator.dart';
 import '../../agent/models/tool_execution_record.dart';
 import '../../agent/orchestrator/local_schedule.dart';
 import '../../agent/security/capability_policy.dart';
+import '../../agent/services/early_sentence.dart';
 import '../../agent/services/tool_labels.dart';
 import '../../agent/services/tool_start.dart';
 import '../../data/repositories/agent_activity_repository.dart';
@@ -18,6 +19,7 @@ import '../../services/voice/native_listening.dart';
 import '../../services/voice/speech_output.dart';
 import '../../services/voice/speech_profile.dart';
 import '../../services/voice/spoken_progress.dart';
+import '../../services/voice/turn_end.dart';
 import '../../services/voice/utterance_listener.dart';
 import '../../services/voice/voice_preferences.dart';
 import '../../services/voice/voice_servers.dart';
@@ -39,11 +41,26 @@ const whileWorking = '(Said while you were working on that - a correction, '
     'an addition or a new request in its place:) ';
 
 final voiceSessionEnd = RegExp(
-  r"^(ok(ay)?[, ]+)?(stop|stop listening|goodbye|bye|bye exa|good ?night|"
-  r"that'?s all|that is all|end (the )?conversation|thanks?,? that'?s all|"
-  r"thank you,? that'?s all|never ?mind|no thanks?|nothing( else)?)[.!]?$",
+  r"^(?:(?:no|nope|ok(?:ay)?|alright|all right|right|well|thanks?|"
+  r"thank you|the|and|so|oh|um+|uh+)[,.!]?\s+)*"
+  r"(?:stop|stop listening|good ?bye|bye(?: bye)?|good ?night|exit|quit|"
+  r"close|end|we'?re done|i'?m done|that'?s it|that'?s all|that is all|"
+  r"end (?:the )?conversation|see (?:you|ya)(?: later)?|talk (?:to you )?later|"
+  r"later|thanks?,? that'?s all|thank you,? that'?s all|never ?mind|"
+  r"no thanks?|nothing(?: else)?)"
+  r"(?:[,.!]?\s+(?:exa|for now|then|thanks?|thank you))*[.!]?$",
   caseSensitive: false,
 );
+
+/// Function words and hesitations: a turn of nothing else is a breath or a
+/// stray syllable, not a request, and is not sent.
+final _fragment = RegExp(
+  r"^(?:(?:the|a|an|and|but|so|or|of|to|um+|uh+|er+|erm|ah+|eh|oh|hm+|mm+)"
+  r"[,.!?]?\s*)+$",
+  caseSensitive: false,
+);
+
+bool isFragment(String heard) => _fragment.hasMatch(heard.trim());
 
 enum WhileThinking { ignore, cancel, amend, replace }
 
@@ -182,6 +199,28 @@ class VoiceSessionController extends ChangeNotifier {
   SpokenProgress? _progress;
   bool _progressAloud = true;
 
+  /// The opening of a reply said while the rest was being written, and when
+  /// it ended: its echo may reach the recogniser a little later.
+  String? _opening;
+  DateTime? _openingEnded;
+
+  /// A turn whose reply the user talked over before it was all written. It
+  /// is left to finish, so the chat keeps the whole answer.
+  Future<void>? _finishing;
+
+  /// What Exa said so recently that the microphone may still be hearing it.
+  String? _audible() {
+    final line = _progress?.audible;
+    final ended = _openingEnded;
+    final opening = ended != null &&
+            DateTime.now().difference(ended) < const Duration(seconds: 2)
+        ? _opening
+        : null;
+    return line == null && opening == null
+        ? null
+        : [?opening, ?line].join(' ');
+  }
+
   /// "Checking your schedule." for the screen; null when there is nothing
   /// more to say than "Thinking...".
   String? get working => _progress?.status;
@@ -265,7 +304,7 @@ class VoiceSessionController extends ChangeNotifier {
       _native = native;
       _utterances = UtteranceListener(ProgressEchoFilter(
         native,
-        audible: () => _progress?.audible,
+        audible: _audible,
         isCommand: isWorkingCommand,
       ));
       _playback = BargeInPlayback(native, speech);
@@ -392,7 +431,7 @@ class VoiceSessionController extends ChangeNotifier {
       var heard = await _nextTurn(next);
       next = null;
       if (_ended) return;
-      if (heard == null || heard.trim().isEmpty) {
+      if (heard == null || heard.trim().isEmpty || isFragment(heard)) {
         silences++;
         if (silences >= _maxSilences) {
           await end();
@@ -435,8 +474,11 @@ class VoiceSessionController extends ChangeNotifier {
         next = thought.next;
         continue;
       }
-      next = await _speak(thought.reply!,
-          allowSchedule: canCorrect, justSaid: _progress?.audible);
+      final reply = thought.reply;
+      // Null when the opening sentence was the whole of it.
+      if (reply == null) continue;
+      next = await _speak(reply,
+          allowSchedule: canCorrect, justSaid: _audible());
     }
   }
 
@@ -481,14 +523,29 @@ class VoiceSessionController extends ChangeNotifier {
   /// reply is not spoken, its approvals are refused, and the new words are
   /// the next turn - folded into the original when they correct it.
   /// Returns the reply to speak, or the turn that replaced it.
+  ///
+  /// The opening sentence of a reply is spoken from in here while the rest
+  /// is written, when the orchestrator vouches for it. What is returned is
+  /// then only what is left to say: null when that is nothing.
   Future<({String? reply, Interruption? next})> _think(String text) async {
     _set(VoicePhase.thinking);
+    _opening = null;
+    _openingEnded = null;
+    final finishing = _finishing;
+    if (finishing != null) {
+      _finishing = null;
+      await finishing.timeout(const Duration(seconds: 5), onTimeout: () {});
+      if (_ended) return (reply: null, next: null);
+    }
     _timing('thinking');
     var active = true;
     var confirming = false;
     // Cancelled when newer words replace this turn: its request stops on
     // the AI server at once, so the newer turn does not wait behind it.
     final cancel = AiCancelToken();
+    String? opening;
+    String? said;
+    Completer<void>? sayingOpening;
     final progress = _progress = SpokenProgress(
       aloud: _progressAloud,
       speak: (line) {
@@ -506,7 +563,23 @@ class VoiceSessionController extends ChangeNotifier {
       text,
       scheduleSession: _schedule,
       voiceReply: _turn?.reply,
+      // Only with a microphone that hears an interruption meanwhile.
+      onFirstSentence: _native == null || _playback == null
+          ? null
+          : (sentence) {
+              // Never over the user, and never into a question of ours.
+              if (!active || _ended || confirming || partial.isNotEmpty) {
+                return;
+              }
+              _timing('first sentence', '${sentence.length} chars');
+              opening = sentence;
+              sayingOpening = Completer<void>();
+              _utterances.cancel();
+            },
       onConfirm: (tool, input) async {
+        if (!active || _ended) return false;
+        // Let the sentence under way end before asking anything.
+        await sayingOpening?.future;
         if (!active || _ended) return false;
         // The question needs the microphone the listener below is using.
         confirming = true;
@@ -536,14 +609,45 @@ class VoiceSessionController extends ChangeNotifier {
         .whenComplete(() => finished = true);
     try {
       if (_native != null) {
-        while (!finished && !_ended) {
+        while ((!finished || opening != null) && !_ended) {
+          final sentence = opening;
+          if (sentence != null) {
+            opening = null;
+            _opening = said = sentence;
+            Interruption? cut;
+            try {
+              await progress.pause();
+              // A progress line just before it may still be echoing.
+              cut = await _speak(sentence, justSaid: _progress?.audible);
+            } finally {
+              _openingEnded = DateTime.now();
+              progress.resume();
+            }
+            if (_ended) {
+              cancel.cancel();
+              return (reply: null, next: null);
+            }
+            if (cut != null) {
+              active = false;
+              sayingOpening?.complete();
+              if (cut.kind == InterruptKind.stop) {
+                cancel.cancel();
+              } else {
+                _finishing = done;
+              }
+              return (reply: null, next: cut);
+            }
+            sayingOpening?.complete();
+            _set(VoicePhase.thinking);
+            continue;
+          }
           if (confirming) {
             await Future.any(
                 [done, Future<void>.delayed(const Duration(milliseconds: 200))]);
             continue;
           }
           final listening = _utterances.listen(
-            needsMoreTime: _profile.needsMoreTime,
+            needsMoreTime: _needsMoreTime,
             finalSilence: const Duration(milliseconds: 500),
             onWords: (words) {
               partial = words;
@@ -563,17 +667,17 @@ class VoiceSessionController extends ChangeNotifier {
             return (reply: null, next: null);
           }
           if (heard == null || confirming) continue;
-          final said = _profile.interpret(NativeListening.stripWake(heard));
-          var meant = speechWhileThinking(said);
+          final words = _profile.interpret(NativeListening.stripWake(heard));
+          var meant = speechWhileThinking(words);
           String? fastSaid;
           if (meant == WhileThinking.amend) {
             // The word lists only settle the clear cases; the fast model
             // tells an addition from a new request, a cancel or an aside.
             fastSaid = await orchestrator.fastRouter
-                ?.speechWhileWorking(request: text, said: said);
+                ?.speechWhileWorking(request: text, said: words);
             meant = whileThinkingFrom(fastSaid) ?? meant;
           }
-          _timing('heard while thinking', '"$said" -> ${meant.name}'
+          _timing('heard while thinking', '"$words" -> ${meant.name}'
               '${fastSaid == null ? '' : ' (fast: $fastSaid)'}');
           switch (meant) {
             case WhileThinking.ignore:
@@ -582,7 +686,7 @@ class VoiceSessionController extends ChangeNotifier {
               active = false;
               cancel.cancel();
               await progress.stop();
-              lines.add(VoiceLine(true, said));
+              lines.add(VoiceLine(true, words));
               return (reply: 'Okay.', next: null);
             case WhileThinking.amend:
               active = false;
@@ -592,7 +696,7 @@ class VoiceSessionController extends ChangeNotifier {
               return (
                 reply: null,
                 next: Interruption(InterruptKind.correction,
-                    '$text\n\n$whileWorking$said$doneSoFar'),
+                    '$text\n\n$whileWorking$words$doneSoFar'),
               );
             case WhileThinking.replace:
               active = false;
@@ -601,7 +705,7 @@ class VoiceSessionController extends ChangeNotifier {
               final doneSoFar = await _alreadyDone(done, () => result);
               return (
                 reply: null,
-                next: Interruption(InterruptKind.correction, '$said$doneSoFar'),
+                next: Interruption(InterruptKind.correction, '$words$doneSoFar'),
               );
           }
         }
@@ -645,9 +749,20 @@ class VoiceSessionController extends ChangeNotifier {
         return (reply: 'Sorry, that did not work. Please try again.', next: null);
       }
       final reply = result!.assistantText.trim();
+      final spoken = said;
+      if (spoken != null && reply.isNotEmpty) {
+        final rest = EarlySentence.remainder(reply, spoken);
+        // Rewritten after all: what they read is what they must hear.
+        if (rest == null) {
+          return (reply: 'Let me put that better. $reply', next: null);
+        }
+        return (reply: rest.isEmpty ? null : rest, next: null);
+      }
       return (reply: reply.isEmpty ? 'Done.' : reply, next: null);
     } finally {
       active = false;
+      final saying = sayingOpening;
+      if (saying != null && !saying.isCompleted) saying.complete();
       await progress.stop();
     }
   }
@@ -697,6 +812,9 @@ class VoiceSessionController extends ChangeNotifier {
     _set(VoicePhase.speaking);
     final played = await speech.speak(text);
     _native?.discard();
+    // Whatever was said before this has died away: a one-word answer to a
+    // question must not be taken for its echo.
+    _openingEnded = null;
     return played;
   }
 
@@ -742,6 +860,10 @@ class VoiceSessionController extends ChangeNotifier {
     debugPrint('exa-timing +${since}ms $step $detail');
   }
 
+  /// "Remind me to..." is given time, whoever is speaking.
+  bool _needsMoreTime(String words) =>
+      _profile.needsMoreTime(words) || TurnEnd.trailsOff(words);
+
   Future<String?> _listen({
     bool fastSchedule = false,
     bool announcement = false,
@@ -753,7 +875,20 @@ class VoiceSessionController extends ChangeNotifier {
     partial = initial ?? '';
     _set(VoicePhase.listening);
     final heard = await _utterances.listen(
-      needsMoreTime: fastSchedule ? _profile.needsMoreTime : null,
+      needsMoreTime: !fastSchedule
+          ? null
+          : announcement
+              ? _profile.needsMoreTime
+              : _needsMoreTime,
+      // A whole question need not wait out the recogniser's own pause. Not
+      // for approvals or announcements, where a short answer decides, nor
+      // when carrying on from words said over Exa.
+      soundsComplete:
+          fastSchedule && !announcement && _native != null && initial == null
+              ? (text) =>
+                  !_needsMoreTime(text) &&
+                  (_schedule.preview(text) != null || TurnEnd.complete(text))
+              : null,
       initial: initial,
       noSpeechFor: noSpeechFor,
       onStablePartial: fastSchedule ? _turn?.prepare : null,

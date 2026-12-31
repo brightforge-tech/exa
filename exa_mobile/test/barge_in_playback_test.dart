@@ -225,6 +225,22 @@ void main() {
       );
     });
 
+    test('a stray word of it is dropped; an answer to a question is not',
+        () async {
+      var result = playback.play('All done. The laptop is set for 11:00.',
+          allowSchedule: false);
+      speaker.finished.complete(true);
+      await result;
+      expect(playback.userTurn('The', firstWords: DateTime.now()), isNull);
+
+      speaker = _Speaker();
+      playback = BargeInPlayback(mic, speaker);
+      result = playback.play('Thursday or Friday?', allowSchedule: false);
+      speaker.finished.complete(true);
+      await result;
+      expect(playback.userTurn('Friday', firstWords: DateTime.now()), 'Friday');
+    });
+
     test('keeps what the user said after it, or with it', () {
       String? mine(String words) => BargeInPlayback.withoutReply(words, set);
       expect(mine('$heard twenty six cancel that'), 'cancel that');
