@@ -229,9 +229,9 @@ class PhoneBridge {
   }) async => PhoneActionOutcome.fromMap(
     await _call<Map<Object?, Object?>>('shareFile', {
       'file_path': filePath,
-      ?'mime_type': mimeType,
-      ?'target_package': targetPackage,
-      ?'text': text,
+      'mime_type': ?mimeType,
+      'target_package': ?targetPackage,
+      'text': ?text,
     }),
   );
 

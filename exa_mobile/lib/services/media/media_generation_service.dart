@@ -98,7 +98,9 @@ class MediaGenerationService {
     this.pollInterval = const Duration(seconds: 15),
     this.maxPollAttempts = 40,
     Future<void> Function(Duration)? sleeper,
-  }) : _settings = settings,
+  })
+     // ignore: prefer_initializing_formals
+     : _settings = settings,
        _configOverride = null,
        _http = httpClient ?? http.Client(),
        _sleeper = sleeper ?? _defaultSleep;
